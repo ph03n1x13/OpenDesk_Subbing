@@ -1,0 +1,323 @@
+"""
+pipeline/batch_scheduler.py — `X=5` + `45m` Batch Trigger, Slicer & Manual Hooks
+================================================================================
+Controls WHEN `workspace/unedited/` PR bundles are sent to the Free-Tier LLM API
+and HOW backlogs are sliced safely:
+
+1. Batch Trigger Rules (configurable in `config.json`):
+   - `count(ready_prs) >= batch_trigger_count` (default `X = 5`)
+   - Oldest waiting PR age `>= max_wait_minutes` (default `45` minutes — prevents
+     overnight starvation when only 2 or 3 PRs arrive!)
+   - Current clock hits a configured `daily_flush_times` slot (e.g. `17:00`, `21:30`)
+   - Manual `--flush-now` override
+2. Backlog Slicer:
+   - Groups whole PRs up to `max_prs_per_llm_call` (`8`) OR `max_words_per_llm_call`
+     (`5,500` words), isolating `3,000–15,000`-word PRs into solo slices so output
+     tokens never truncate mid-story.
+   - Sleeps `cooldown_seconds_between_calls` (`65s`) between consecutive slices so
+     Free-Tier per-minute TPM/RPM limits reset cleanly.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .config_loader import Secrets
+from .ledger import ArchiveLedger
+from .llm_client import run_single_shot_batch
+from .packager import (
+    BATCH_MANIFEST_FILE,
+    BATCH_OUT_FILE,
+    package_batch_output,
+    stage_batch_input,
+)
+from .utils import STATE_DIR, atomic_write_text, log_event, today_str
+
+FLUSH_STATE_FILE = STATE_DIR / "last_daily_flush.json"
+
+
+# ---------------------------------------------------------------------------
+# 1. TRIGGER EVALUATION (`X=5` COUNT OR `45m` TIMEOUT OR DAILY FLUSH)
+# ---------------------------------------------------------------------------
+def _check_daily_flush_slot(flush_times: list[str]) -> str | None:
+    """
+    Check if current local `HH:MM` has passed a configured `daily_flush_times`
+    slot (within a 15-minute window) that hasn't fired yet today.
+    """
+    if not flush_times:
+        return None
+
+    now = datetime.datetime.now()
+    today = today_str()
+    fired_today: list[str] = []
+    if FLUSH_STATE_FILE.is_file():
+        try:
+            data = json.loads(FLUSH_STATE_FILE.read_text(encoding="utf-8"))
+            if data.get("date") == today:
+                fired_today = list(data.get("slots", []))
+        except Exception:
+            pass
+
+    now_minutes = now.hour * 60 + now.minute
+    for slot in flush_times:
+        slot = slot.strip()
+        if slot in fired_today or ":" not in slot:
+            continue
+        try:
+            hh, mm = [int(x) for x in slot.split(":", 1)]
+            slot_minutes = hh * 60 + mm
+        except ValueError:
+            continue
+
+        # Trigger if within `[slot_minutes, slot_minutes + 15]`
+        if 0 <= (now_minutes - slot_minutes) <= 15:
+            fired_today.append(slot)
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(
+                FLUSH_STATE_FILE,
+                json.dumps({"date": today, "slots": fired_today}, indent=2) + "\n",
+            )
+            return slot
+
+    return None
+
+
+def evaluate_batch_trigger(
+    ready_prs: list[dict[str, Any]],
+    batch_cfg: dict[str, Any],
+    *,
+    force_flush: bool = False,
+) -> tuple[bool, str]:
+    """
+    Decide whether waiting PRs in `workspace/unedited/` should be edited right now.
+    Returns `(should_run, human_readable_reason)`.
+    """
+    count = len(ready_prs)
+    if count == 0:
+        return False, "No PRs waiting in workspace/unedited/"
+
+    if force_flush:
+        return True, f"Manual --flush-now requested ({count} PR(s) waiting)"
+
+    trigger_x = int(batch_cfg.get("batch_trigger_count", 5))
+    if count >= trigger_x:
+        return True, f"Queue reached batch_trigger_count ({count} >= {trigger_x})"
+
+    max_wait_min = float(batch_cfg.get("max_wait_minutes", 45))
+    oldest_iso = ready_prs[0]["queued_at"]
+    oldest_dt = datetime.datetime.fromisoformat(oldest_iso)
+    waited_min = (datetime.datetime.now() - oldest_dt).total_seconds() / 60.0
+    if waited_min >= max_wait_min:
+        return (
+            True,
+            f"Oldest PR ({ready_prs[0]['ticket_id']}) waited {waited_min:.1f}m >= {max_wait_min:.0f}m timeout",
+        )
+
+    matched_slot = _check_daily_flush_slot(batch_cfg.get("daily_flush_times", []))
+    if matched_slot:
+        return True, f"Scheduled daily flush time ({matched_slot}) reached with {count} waiting PR(s)"
+
+    return (
+        False,
+        f"Waiting for batch trigger: {count}/{trigger_x} PR(s) queued "
+        f"(oldest waited {waited_min:.1f}m / {max_wait_min:.0f}m)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. WHOLE-FILE BACKLOG SLICER (NEVER SPLITS A PR MID-DOCUMENT)
+# ---------------------------------------------------------------------------
+def build_batch_slices(
+    ready_prs: list[dict[str, Any]],
+    batch_cfg: dict[str, Any],
+) -> list[list[dict[str, Any]]]:
+    """
+    Partition `ready_prs` into safe whole-PR slices:
+    - Up to `max_prs_per_llm_call` (8) OR `max_words_per_llm_call` (5,500 words).
+    - Oversized PRs (`>= solo_pr_word_threshold`, 3,000 words) get a solo 1-PR slice.
+    """
+    max_files = int(batch_cfg.get("max_prs_per_llm_call", 8))
+    max_words = int(batch_cfg.get("max_words_per_llm_call", 5500))
+    solo_thresh = int(batch_cfg.get("solo_pr_word_threshold", 3000))
+
+    slices: list[list[dict[str, Any]]] = []
+    current_slice: list[dict[str, Any]] = []
+    current_words = 0
+
+    for pr in ready_prs:
+        words = int(pr.get("word_count") or 0)
+        if words >= solo_thresh:
+            if current_slice:
+                slices.append(current_slice)
+                current_slice = []
+                current_words = 0
+            slices.append([pr])
+            continue
+
+        if current_slice and (
+            len(current_slice) >= max_files or (current_words + words) > max_words
+        ):
+            slices.append(current_slice)
+            current_slice = []
+            current_words = 0
+
+        current_slice.append(pr)
+        current_words += words
+
+    if current_slice:
+        slices.append(current_slice)
+
+    return slices
+
+
+# ---------------------------------------------------------------------------
+# 3. AUTOMATED SINGLE-SHOT BATCH RUNNER
+# ---------------------------------------------------------------------------
+def run_pending_batches_if_triggered(
+    *,
+    config: dict[str, Any],
+    secrets: Secrets,
+    ledger: ArchiveLedger,
+    force_flush: bool = False,
+) -> tuple[int, int]:
+    """
+    Check batch trigger conditions; if met, slice waiting PRs and process them
+    via stateless 1-shot Free-Tier API calls. Returns `(total_packaged, total_failed)`.
+    """
+    batch_cfg = config["batch_trigger"]
+    llm_cfg = config["llm_providers"]
+
+    ready_prs = ledger.get_ready_prs()
+    should_run, reason = evaluate_batch_trigger(ready_prs, batch_cfg, force_flush=force_flush)
+    if not should_run:
+        log_event("BATCH_WAIT", reason, also_print=True)
+        return 0, 0
+
+    if not secrets.has_any_llm_key():
+        log_event(
+            "LLM_KEY_MISSING",
+            f"Batch triggered ({reason}), but neither GEMINI_API_KEY nor OPENROUTER_API_KEY is set in .env!",
+            also_print=True,
+        )
+        return 0, 0
+
+    log_event("BATCH_START", reason, also_print=True)
+    slices = build_batch_slices(ready_prs, batch_cfg)
+    cooldown_sec = float(batch_cfg.get("cooldown_seconds_between_calls", 65))
+
+    total_packaged = 0
+    total_failed = 0
+
+    for idx, pr_slice in enumerate(slices):
+        if idx > 0 and cooldown_sec > 0:
+            log_event(
+                "RPM_COOLDOWN",
+                f"Sleeping {cooldown_sec:.0f}s before slice {idx + 1}/{len(slices)} to respect Free-Tier RPM/TPM",
+                also_print=True,
+            )
+            time.sleep(cooldown_sec)
+
+        batch_prompt, manifest_items = stage_batch_input(pr_slice)
+        if not manifest_items:
+            continue
+
+        total_words = sum(it["words"] for it in manifest_items)
+        batch_id = f"batch_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
+        result = run_single_shot_batch(
+            batch_prompt,
+            llm_cfg=llm_cfg,
+            secrets=secrets,
+        )
+        ledger.record_llm_batch(
+            batch_id=batch_id,
+            provider=result.provider,
+            model=result.model,
+            pr_count=len(manifest_items),
+            input_words=total_words,
+            est_input_tok=result.est_input_tokens,
+            est_output_tok=result.est_output_tokens,
+            http_status=result.http_status,
+            duration_ms=result.duration_ms,
+        )
+
+        if not result.success:
+            log_event(
+                "BATCH_ABORT",
+                f"LLM batch failed ({result.error_message}); keeping PRs safely in workspace/unedited/",
+                also_print=True,
+            )
+            total_failed += len(manifest_items)
+            break
+
+        pkg_ok, pkg_fail = package_batch_output(
+            result.output_text,
+            manifest_items,
+            ledger,
+        )
+        total_packaged += pkg_ok
+        total_failed += pkg_fail
+
+    return total_packaged, total_failed
+
+
+# ---------------------------------------------------------------------------
+# 4. MANUAL OPENCODE TUI `/edit-prs` COMPATIBILITY HOOKS
+# ---------------------------------------------------------------------------
+def stage_next_slice_for_manual_agent(config: dict[str, Any], ledger: ArchiveLedger) -> int:
+    """
+    Used by `.opencode/commands/edit-prs.md` when a human runs `/edit-prs`
+    interactively inside OpenCode TUI (`0` API tokens on file extraction).
+    """
+    ready_prs = ledger.get_ready_prs()
+    if not ready_prs:
+        print("STATUS: NO_PENDING_FILES")
+        print("No PR bundles waiting in workspace/unedited/.")
+        return 0
+
+    slices = build_batch_slices(ready_prs, config["batch_trigger"])
+    _, manifest_items = stage_batch_input(slices[0])
+    if not manifest_items:
+        print("STATUS: NO_VALID_FILES_IN_BATCH")
+        return 0
+
+    remaining = max(0, len(ready_prs) - len(manifest_items))
+    print("STATUS: BATCH_READY")
+    print(
+        f"Staged {len(manifest_items)} PR(s) ({sum(i['words'] for i in manifest_items)} words) "
+        f"-> state/.staging/batch_in.txt"
+    )
+    print(f"Remaining queued PR bundles for subsequent batch(es): {remaining}")
+    return 0
+
+
+def commit_staged_slice_from_manual_agent(ledger: ArchiveLedger) -> int:
+    """
+    Used by `.opencode/commands/edit-prs.md` after OpenCode writes `state/.staging/batch_out.txt`.
+    """
+    if not BATCH_MANIFEST_FILE.is_file() or not BATCH_OUT_FILE.is_file():
+        print("STATUS: ERROR_MISSING_STAGING_FILES")
+        return 1
+
+    manifest_data = json.loads(BATCH_MANIFEST_FILE.read_text(encoding="utf-8"))
+    manifest_items = manifest_data.get("items", [])
+    raw_out = BATCH_OUT_FILE.read_text(encoding="utf-8")
+
+    pkg_ok, pkg_fail = package_batch_output(raw_out, manifest_items, ledger)
+    remaining = len(ledger.get_ready_prs())
+
+    if pkg_fail > 0:
+        print("STATUS: PARTIAL_SAVE_ERROR")
+        print(f"Packaged {pkg_ok}/{len(manifest_items)} story folder(s); {pkg_fail} kept in workspace/unedited/.")
+        print(f"Remaining queued PR bundles in workspace/unedited/: {remaining}")
+        return 1
+
+    print("STATUS: SAVE_COMPLETE")
+    print(f"Successfully packaged {pkg_ok} story folder(s) into workspace/ready_for_cms/.")
+    print(f"Remaining queued PR bundles in workspace/unedited/: {remaining}")
+    return 0

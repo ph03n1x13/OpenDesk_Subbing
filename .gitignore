@@ -1,0 +1,78 @@
+# ==============================================================================
+# OpenDesk_Subbing — Git Ignore Rules (Secrets, Live Config, State, Venv & PR Data)
+# ==============================================================================
+
+# 1. Secrets, Live Email Rules & Local Agent Configs (NEVER commit real keys/emails)
+.env
+.env.*
+!.env.example
+config.json
+!config.example.json
+*.key
+*.pem
+*secret*
+*credentials*
+auth.json
+opencode.json
+opencode.jsonc
+.opencode/*.json
+.opencode/*.jsonc
+.opencode/node_modules/
+.opencode/package*.json
+.opencode/bun.lock*
+
+# 2. Python Virtual Environments & Bytecode
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 3. Runtime State Database, Locks & Logs
+state/
+logs/
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.lock
+
+# 4. Working Press Releases, Staging & Generated Outputs (Keep empty folder skeletons)
+workspace/.staging_mail/
+workspace/unedited/*
+!workspace/unedited/.gitkeep
+workspace/ready_for_cms/*
+!workspace/ready_for_cms/.gitkeep
+workspace/needs_check/*
+!workspace/needs_check/.gitkeep
+workspace/uploaded_to_cms/*
+!workspace/uploaded_to_cms/.gitkeep
+
+# 5. Local Test Artifacts & Archive Backups
+tests/tmp_*/
+tests/output_*/
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+*.bak
+*.tmp
+
+# 6. OS, Editor & Microsoft Office Temporary Lock Files
+~$*
+.~lock.*
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
