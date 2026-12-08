@@ -390,6 +390,7 @@ class ArchiveLedger:
                     packaged_at         TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_pr_file_sha ON pr_records(file_sha256);
+                CREATE INDEX IF NOT EXISTS idx_pr_norm_sha ON pr_records(norm_text_sha256);
                 CREATE INDEX IF NOT EXISTS idx_pr_day_date ON pr_records(day_date);
                 CREATE INDEX IF NOT EXISTS idx_pr_status   ON pr_records(status);
 
@@ -522,6 +523,7 @@ class ArchiveLedger:
         cutoff_event = (
             datetime.date.today() - datetime.timedelta(days=event_days)
         ).isoformat()
+        cutoff_query = min(cutoff_shingle, cutoff_event)
 
         with self._connect() as conn:
             # Gate 3: Exact file byte SHA-256 or exact normalized text SHA-256
@@ -561,13 +563,15 @@ class ArchiveLedger:
                   AND status IN ('READY_FOR_BATCH', 'PACKAGED')
                 ORDER BY queued_at ASC;
                 """,
-                (cutoff_shingle,),
+                (cutoff_query,),
             ).fetchall()
 
         # Gate 4A: Cross-Format Shingle Containment (`A.docx` vs `C.pdf`)
         best_shingle_row = None
         best_shingle_score = 0.0
         for row in recent_rows:
+            if row["day_date"] < cutoff_shingle:
+                continue
             prev_shingles = json.loads(row["shingles_json"] or "[]")
             overlap = shingle_containment(shingles, prev_shingles)
             if overlap > best_shingle_score:
@@ -895,8 +899,8 @@ class ArchiveLedger:
                 "SELECT queued_at, word_count FROM pr_records WHERE status = 'READY_FOR_BATCH' ORDER BY queued_at ASC;"
             ).fetchall()
             packaged_today = conn.execute(
-                "SELECT COUNT(*) AS c FROM pr_records WHERE status = 'PACKAGED' AND day_date = ?;",
-                (day,),
+                "SELECT COUNT(*) AS c FROM pr_records WHERE status = 'PACKAGED' AND packaged_at LIKE ?;",
+                (f"{day}%",),
             ).fetchone()["c"]
             packaged_total = conn.execute(
                 "SELECT COUNT(*) AS c FROM pr_records WHERE status = 'PACKAGED';"

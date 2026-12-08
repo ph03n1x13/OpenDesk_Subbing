@@ -6,15 +6,20 @@ tests/test_ledger.py — Focused Unit Tests for `pipeline/ledger.py`
 from __future__ import annotations
 
 import datetime
+from pathlib import Path
+import sqlite3
+import tempfile
 import unicodedata
 import unittest
 from unittest.mock import patch
 
 from pipeline.ledger import (
+    ArchiveLedger,
     compute_shingles,
     extract_event_anchors,
     shingle_containment,
 )
+from pipeline.utils import ensure_workspace_Skeleton, use_workspace_root
 
 
 class LedgerTests(unittest.TestCase):
@@ -81,6 +86,83 @@ class LedgerTests(unittest.TestCase):
         self.assertIn("সোনালী ব্যাংক", anchors["entities"])
         self.assertIn(unicodedata.normalize("NFC", "বাণিজ্য মন্ত্রণালয়"), anchors["entities"])
         self.assertNotIn("এবং সোনালী ব্যাংক", anchors["entities"])
+
+    def test_norm_sha_index_gate4b_longer_lookback_and_packaged_today(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with use_workspace_root(Path(tmp)) as paths:
+                ensure_workspace_Skeleton()
+                ledger = ArchiveLedger()
+
+                with sqlite3.connect(str(paths.ledger_db_file)) as conn:
+                    indexes = {
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'index';"
+                        ).fetchall()
+                    }
+                self.assertIn("idx_pr_norm_sha", indexes)
+
+                old_day = (datetime.date.today() - datetime.timedelta(days=5)).isoformat()
+                pr_a = (
+                    "Apex Green Bank PLC and SolarGrid Bangladesh Limited signed a deal "
+                    "on 26 November in Dhaka for Tk 5,000 crore across 14 zones at 7 per cent."
+                )
+                pr_b = (
+                    "SolarGrid Bangladesh Limited partnered with Apex Green Bank PLC in Dhaka "
+                    "on 26 November for Tk 5,000 crore across 14 zones at 7 per cent interest."
+                )
+                ledger.register_ready_pr(
+                    ticket_id="PR-OLD-001",
+                    day_date=old_day,
+                    seq_num=1,
+                    sender="editor@newsroom.org",
+                    subject="Apex Green Bank signs deal",
+                    primary_filename="A.docx",
+                    detected_language="en",
+                    word_count=26,
+                    file_sha256="sha-old-a",
+                    norm_text_sha256="norm-old-a",
+                    shingles=compute_shingles(pr_a),
+                    anchors=extract_event_anchors(pr_a),
+                    unedited_dir=paths.unedited_dir / "PR-OLD-001",
+                    saved_photos=[],
+                )
+
+                # Gate 4B still matches 5-day-old event when event lookback (7d) > shingle lookback (2d)
+                decision, _, _, _ = ledger.evaluate_duplication(
+                    file_sha256="sha-new-b",
+                    extracted_text=pr_b,
+                    dedup_cfg={
+                        "shingle_lookback_days": 2,
+                        "same_event_lookback_days": 7,
+                        "exact_or_format_dup_threshold": 0.85,
+                        "same_event_anchor_threshold": 0.55,
+                    },
+                )
+                self.assertEqual(decision.kind, "SAME_EVENT_DIFF_ANGLE")
+                self.assertEqual(decision.matched_ticket_id, "PR-OLD-001")
+
+                # Gate 4A must NOT match the 5-day-old copy when shingle_lookback_days is 2
+                decision_shingle, _, _, _ = ledger.evaluate_duplication(
+                    file_sha256="sha-new-a-pdf",
+                    extracted_text=pr_a,
+                    dedup_cfg={
+                        "shingle_lookback_days": 2,
+                        "same_event_lookback_days": 2,
+                        "exact_or_format_dup_threshold": 0.85,
+                        "same_event_anchor_threshold": 0.55,
+                    },
+                )
+                self.assertEqual(decision_shingle.kind, "UNIQUE")
+
+                # PR queued 5 days ago but packaged today counts toward today's packaged_today
+                ledger.mark_packaged(
+                    ticket_id="PR-OLD-001",
+                    output_dir=paths.ready_for_cms_dir / "2026-12-09" / "001_Apex",
+                    output_docx_path=paths.ready_for_cms_dir / "2026-12-09" / "001_Apex" / "Apex.docx",
+                )
+                summary = ledger.get_status_summary()
+                self.assertEqual(summary["packaged_today"], 1)
 
 
 if __name__ == "__main__":
