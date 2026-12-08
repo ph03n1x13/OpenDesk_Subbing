@@ -754,7 +754,6 @@ html, body {
 .story-row.has-issue {
   background: var(--issue-bg);
   border-bottom-color: var(--issue-border);
-  box-shadow: inset 3px 0 0 var(--issue-accent);
 }
 .story-row.has-issue:hover {
   background: var(--issue-bg-hover);
@@ -1016,13 +1015,8 @@ html, body {
 }
 .banner-issue,
 .banner-caution {
-  background: var(--issue-bg);
+  background: var(--bg);
   border-color: var(--issue-border);
-  box-shadow: inset 3px 0 0 var(--issue-accent);
-}
-.banner-issue .banner-title,
-.banner-caution .banner-title {
-  color: var(--warn-ink);
 }
 .banner-row {
   display: flex;
@@ -1174,8 +1168,8 @@ html, body {
   align-items: flex-start;
   gap: 10px;
   padding: 10px 12px;
-  border: 1px solid var(--issue-border);
-  background: var(--issue-bg);
+  border: 1px solid var(--border);
+  background: var(--bg);
   color: var(--ink);
   border-radius: var(--radius-md);
   font-size: var(--ui-size);
@@ -1186,8 +1180,7 @@ html, body {
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 .flag-item:hover {
-  background: var(--issue-bg-hover);
-  border-color: var(--issue-accent);
+  border-color: var(--border-strong);
 }
 .flag-item .flag-dot {
   margin-top: 7px;

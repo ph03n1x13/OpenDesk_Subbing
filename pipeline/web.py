@@ -111,7 +111,11 @@ def create_app(
 
     @app.get("/styles.css")
     def serve_styles() -> FileResponse:
-        return FileResponse(str(WEB_DIR / "styles.css"), media_type="text/css")
+        return FileResponse(
+            str(WEB_DIR / "styles.css"),
+            media_type="text/css",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.get("/favicon.svg")
     @app.get("/favicon.ico")
@@ -124,6 +128,10 @@ def create_app(
 
     @app.get("/")
     def serve_index() -> FileResponse:
-        return FileResponse(str(WEB_DIR / "index.html"), media_type="text/html")
+        return FileResponse(
+            str(WEB_DIR / "index.html"),
+            media_type="text/html",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     return app
