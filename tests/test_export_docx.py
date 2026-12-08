@@ -190,6 +190,38 @@ class ExportDocxTests(unittest.TestCase):
                     upsert_caution_box_in_docx(docx_path, [note])
                 self.assertEqual(list(root.glob("*.part")), [])
 
+    def test_markdown_to_check_headers_inline_italics_and_prose_not_truncated(self) -> None:
+        raw = (
+            "**Central bank trims `Tk5,000 crore` bond plan**\n"
+            "The central bank cut its quarterly bond target on Wednesday.\n\n"
+            "### Market reaction\n"
+            "To check liquidity pressure, *treasury yields* fell by 15 basis points.\n\n"
+            "---\n"
+            "**TO CHECK / MISSING DATA & FLAGS:**\n"
+            "- Verify yield figure (বাংলা)\n"
+        )
+        story = parse_edited_txt(raw)
+        self.assertIsNone(story.subhead)
+        self.assertEqual(len(story.paragraphs), 3)
+        self.assertEqual(story.flags, ["Verify yield figure (বাংলা)"])
+
+        clean_txt = format_clean_cms_text(story)
+        self.assertNotIn("**", clean_txt)
+        self.assertNotIn("*", clean_txt)
+        self.assertNotIn("`", clean_txt)
+        self.assertNotIn("###", clean_txt)
+        self.assertNotIn("TO CHECK", clean_txt)
+        self.assertIn("To check liquidity pressure, treasury yields fell by 15 basis points.", clean_txt)
+
+        doc = build_newsroom_docx(story)
+        body_para_text = "\n".join(p.text for p in doc.paragraphs)
+        self.assertNotIn("*", body_para_text)
+        self.assertNotIn("`", body_para_text)
+        italic_runs = [
+            r.text for p in doc.paragraphs for r in p.runs if r.italic and "treasury yields" in r.text
+        ]
+        self.assertEqual(italic_runs, ["treasury yields"])
+
 
 if __name__ == "__main__":
     unittest.main()

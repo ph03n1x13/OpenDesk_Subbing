@@ -36,12 +36,16 @@ BANGLA_FONT = "Nirmala UI"
 
 # Matches contiguous spans of Bengali Unicode (`U+0980..U+09FF` + Danda + ZWJ/ZWNJ)
 BANGLA_SPAN_RE = re.compile(r"([\u0980-\u09FF\u0964\u0965\u200c\u200d]+)")
-INLINE_TOKEN_RE = re.compile(r"(\*\*[^*\n]+\*\*|`[^`\n]+`)")
+INLINE_TOKEN_RE = re.compile(r"(\*\*[^*\n]+\*\*|\*(?!\s)[^*\n]+(?<!\s)\*|`[^`\n]+`)")
 DATELINE_RE = re.compile(r"^([A-Z][A-Z\s'.]{1,30}?\s*(?:—|–|--)\s+)(.+)$", re.DOTALL)
 STATS_BLOCK_RE = re.compile(r"<statistics>\s*(.*?)\s*</statistics>", re.IGNORECASE | re.DOTALL)
-FLAGS_SECTION_RE = re.compile(
-    r"(?:\n\s*-{3,}\s*\n|\n)\s*TO CHECK(?:\s*/\s*MISSING DATA[^\n]*|\b[^\n]*?):?\s*\n(.*)$",
+FLAGS_AFTER_RULE_RE = re.compile(
+    r"\n\s*-{3,}\s*\n\s*(?:#{1,6}\s*|\*{1,2})?TO CHECK(?:\s*/\s*MISSING DATA[^\n]*|\b[^\n]*?):?\*{0,2}\s*\n(.*)$",
     re.IGNORECASE | re.DOTALL,
+)
+FLAGS_HEADER_ONLY_RE = re.compile(
+    r"\n\s*(?:(?:#{1,6}\s*|\*{1,2})\s*TO CHECK(?:\s*/\s*MISSING DATA[^\n]*|\b[^\n]*?):?\*{0,2}|TO CHECK(?:\s*/\s*MISSING DATA[^\n]*|\s*:))\s*\n(.*)$",
+    re.DOTALL,
 )
 BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•]|\d+\.)\s+")
 HEADING_MD_PREFIX_RE = re.compile(r"^\s*#{1,6}\s*")
@@ -93,13 +97,36 @@ def _parse_bullet_lines(raw_block: str) -> list[str]:
     return items
 
 
+def strip_inline_markdown(text: str) -> str:
+    """Remove leading markdown heading prefixes and inline `**bold**`, `*italic*`, `` `code` `` markers."""
+    cleaned = HEADING_MD_PREFIX_RE.sub("", text).strip()
+    while True:
+        parts: list[str] = []
+        for token in INLINE_TOKEN_RE.split(cleaned):
+            if not token:
+                continue
+            if token.startswith("**") and token.endswith("**") and len(token) > 4:
+                parts.append(token[2:-2])
+            elif token.startswith("*") and token.endswith("*") and len(token) > 2:
+                parts.append(token[1:-1])
+            elif token.startswith("`") and token.endswith("`") and len(token) > 2:
+                parts.append(token[1:-1])
+            else:
+                parts.append(token)
+        next_cleaned = "".join(parts).strip()
+        if next_cleaned == cleaned:
+            return next_cleaned
+        cleaned = next_cleaned
+
+
 def parse_edited_txt(raw_text: str, fallback_title: str = "Untitled Story") -> EditedStory:
     """Split an edited story block into Headline, Subhead, Body, Statistics, and Flags."""
     text = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
     # 1. Extract bottom `TO CHECK / MISSING DATA & FLAGS` section
     flags: list[str] = []
-    flags_match = FLAGS_SECTION_RE.search("\n" + text)
+    padded = "\n" + text
+    flags_match = FLAGS_AFTER_RULE_RE.search(padded) or FLAGS_HEADER_ONLY_RE.search(padded)
     if flags_match:
         flags = _parse_bullet_lines(flags_match.group(1))
         cut_idx = max(0, flags_match.start() - 1)
@@ -131,17 +158,23 @@ def parse_edited_txt(raw_text: str, fallback_title: str = "Untitled Story") -> E
     paragraphs: list[str] = []
 
     if len(blocks) == 1:
-        paragraphs = first_lines[1:]
+        paragraphs = [HEADING_MD_PREFIX_RE.sub("", ln).strip() for ln in first_lines[1:]]
     else:
         if len(first_lines) > 1:
-            if DATELINE_RE.match(first_lines[1]):
-                paragraphs.extend(first_lines[1:])
+            candidate_sub = HEADING_MD_PREFIX_RE.sub("", first_lines[1]).strip()
+            if (
+                len(first_lines) == 2
+                and not DATELINE_RE.match(first_lines[1])
+                and len(candidate_sub) <= 140
+                and not candidate_sub.endswith((".", "!", "?", '."', "”", ".'"))
+            ):
+                subhead = candidate_sub
             else:
-                subhead = HEADING_MD_PREFIX_RE.sub("", " ".join(first_lines[1:])).strip()
+                paragraphs.extend(HEADING_MD_PREFIX_RE.sub("", ln).strip() for ln in first_lines[1:])
 
         for blk in blocks[1:]:
             for ln in blk.split("\n"):
-                stripped = ln.strip()
+                stripped = HEADING_MD_PREFIX_RE.sub("", ln.strip()).strip()
                 if stripped and not re.fullmatch(r"-{3,}", stripped):
                     paragraphs.append(stripped)
 
@@ -159,11 +192,11 @@ def format_clean_cms_text(story: EditedStory) -> str:
     Build pure publishable story text (`<Headline>_clean.txt`) containing ONLY
     Headline (+ optional Subhead) + Body paragraphs for direct CMS copy-paste.
     """
-    header_lines = [story.headline]
+    header_lines = [strip_inline_markdown(story.headline)]
     if story.subhead:
-        header_lines.append(story.subhead)
+        header_lines.append(strip_inline_markdown(story.subhead))
     parts = ["\n".join(header_lines)]
-    parts.extend(story.paragraphs)
+    parts.extend(strip_inline_markdown(p) for p in story.paragraphs)
     return "\n\n".join(parts).strip() + "\n"
 
 
@@ -234,13 +267,17 @@ def add_formatted_text(
     italic: bool = False,
     color_rgb: RGBColor | None = None,
 ) -> None:
-    """Render text into `paragraph`, stripping inline `**bold**` and `` `code` `` markdown."""
+    """Render text into `paragraph`, stripping inline `**bold**`, `*italic*`, and `` `code` `` markdown."""
     for token in INLINE_TOKEN_RE.split(text):
         if not token:
             continue
         if token.startswith("**") and token.endswith("**") and len(token) > 4:
-            _append_script_aware_runs(
+            add_formatted_text(
                 paragraph, token[2:-2], size_pt, bold=True, italic=italic, color_rgb=color_rgb
+            )
+        elif token.startswith("*") and token.endswith("*") and len(token) > 2:
+            add_formatted_text(
+                paragraph, token[1:-1], size_pt, bold=bold, italic=True, color_rgb=color_rgb
             )
         elif token.startswith("`") and token.endswith("`") and len(token) > 2:
             _append_script_aware_runs(
