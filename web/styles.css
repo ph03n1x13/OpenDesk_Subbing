@@ -4,32 +4,32 @@
 [data-scheme="paper"] {
   color-scheme: light;
   --bg: #ffffff;
-  --bg-subtle: #f7f7f5;
-  --bg-hover: #f0f0ec;
-  --bg-active: #e7e7e2;
-  --border: #e6e5e0;
-  --border-strong: #d0cfc8;
+  --bg-subtle: #fafafa;
+  --bg-hover: #f2f2f2;
+  --bg-active: #e8e8e8;
+  --border: #e5e5e5;
+  --border-strong: #d1d1d1;
 
-  --ink: #161614;
-  --ink-secondary: #4e4d48;
-  --ink-muted: #706f69;
+  --ink: #111111;
+  --ink-secondary: #525252;
+  --ink-muted: #737373;
 
-  --primary-bg: #181816;
+  --primary-bg: #111111;
   --primary-ink: #ffffff;
-  --primary-hover: #2e2e2a;
-  --accent: #181816;
+  --primary-hover: #262626;
+  --accent: #111111;
 
   --caution-ink: #b91c1c;
-  --warn-ink: #a15207;
+  --warn-ink: #111111;
 
   --ok-dot: #15803d;
-  --warn-dot: #c26d0a;
+  --warn-dot: #111111;
   --caution-dot: #c92a2a;
-  --idle-dot: #76756f;
+  --idle-dot: #737373;
 
-  --focus-ring: #181816;
-  --selection-bg: #e4e3dc;
-  --selection-ink: #161614;
+  --focus-ring: #111111;
+  --selection-bg: #e5e5e5;
+  --selection-ink: #111111;
   --pill-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
   --theme-tracking-offset: 0em;
 
@@ -90,10 +90,10 @@
   --accent: #26211a;
 
   --caution-ink: #a61e1e;
-  --warn-ink: #994f06;
+  --warn-ink: #1e1b16;
 
   --ok-dot: #166534;
-  --warn-dot: #b45309;
+  --warn-dot: #1e1b16;
   --caution-dot: #b91c1c;
   --idle-dot: #7b7263;
 
@@ -123,10 +123,10 @@
   --accent: #1d4ed8;
 
   --caution-ink: #b91c1c;
-  --warn-ink: #a15207;
+  --warn-ink: #101620;
 
   --ok-dot: #15803d;
-  --warn-dot: #c26d0a;
+  --warn-dot: #101620;
   --caution-dot: #dc2626;
   --idle-dot: #68778a;
 
@@ -156,10 +156,10 @@
   --accent: #ededef;
 
   --caution-ink: #f87171;
-  --warn-ink: #e5a93c;
+  --warn-ink: #ededef;
 
   --ok-dot: #22c55e;
-  --warn-dot: #f59e0b;
+  --warn-dot: #ededef;
   --caution-dot: #ef4444;
   --idle-dot: #7c7c88;
 
@@ -189,10 +189,10 @@
   --accent: #60a5fa;
 
   --caution-ink: #f87171;
-  --warn-ink: #fbbf24;
+  --warn-ink: #e6edf3;
 
   --ok-dot: #34d399;
-  --warn-dot: #fbbf24;
+  --warn-dot: #e6edf3;
   --caution-dot: #f87171;
   --idle-dot: #7d8d9e;
 
@@ -222,10 +222,10 @@
   --accent: #000000;
 
   --caution-ink: #991b1b;
-  --warn-ink: #854d0e;
+  --warn-ink: #000000;
 
   --ok-dot: #14532d;
-  --warn-dot: #a16207;
+  --warn-dot: #000000;
   --caution-dot: #b91c1c;
   --idle-dot: #525252;
 
@@ -587,7 +587,10 @@ html, body {
   flex-shrink: 0;
 }
 .dot-ok { background: var(--ok-dot); }
-.dot-warn { background: var(--warn-dot); }
+.dot-warn {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.75px var(--warn-dot);
+}
 .dot-caution { background: var(--caution-dot); }
 .dot-idle { background: var(--idle-dot); }
 .dot-busy {

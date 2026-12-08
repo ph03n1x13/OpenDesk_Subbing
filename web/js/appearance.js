@@ -22,10 +22,10 @@ export const COLOR_SCHEMES = Object.freeze([
     note: "Crisp neutral editorial paper",
     swatches: {
       bg: "#ffffff",
-      rail: "#f7f7f5",
-      border: "#e6e5e0",
-      ink: "#161614",
-      accent: "#181816",
+      rail: "#fafafa",
+      border: "#e5e5e5",
+      ink: "#111111",
+      accent: "#111111",
     },
   },
   {
