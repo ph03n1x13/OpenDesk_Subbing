@@ -244,7 +244,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
       el("span", { className: "mono-meta", textContent: story.id }),
       el("span", { className: "mono-meta", textContent: langTag }),
       story.primary_filename
-        ? el("span", { className: "field-hint", textContent: story.primary_filename })
+        ? el("span", { className: "field-hint action-bar-filename", textContent: story.primary_filename })
         : null,
       saveIndicatorEl
     );
@@ -399,8 +399,8 @@ export function renderStoryWorkspace(container, story, callbacks) {
     );
 
     const modelNote = story.llm_model
-      ? el("span", { className: "mono-meta", textContent: `${story.llm_provider}/${story.llm_model}` })
-      : el("span", { className: "mono-meta", textContent: story.status });
+      ? el("span", { className: "mono-meta subbar-model", textContent: `${story.llm_provider}/${story.llm_model}` })
+      : el("span", { className: "mono-meta subbar-model", textContent: story.status });
     container.append(el("div", { className: "story-subbar" }, subtabs, modelNote));
 
     // 4. Scrollable Content Area

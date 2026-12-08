@@ -25,6 +25,7 @@ const dom = {
   deskView: document.getElementById("desk-view"),
   settingsView: document.getElementById("settings-view"),
   storyRail: document.getElementById("story-rail"),
+  railBackdrop: document.getElementById("rail-backdrop"),
   storyList: document.getElementById("story-list"),
   workspacePane: document.getElementById("workspace-pane"),
   railSearch: document.getElementById("rail-search"),
@@ -234,7 +235,7 @@ function renderStoryList() {
     row.append(top, title, meta);
     row.addEventListener("click", () => {
       selectStory(item.id);
-      dom.storyRail.classList.remove("is-open");
+      setRailOpen(false);
     });
     dom.storyList.append(row);
   }
@@ -420,9 +421,17 @@ dom.brandHome.addEventListener("click", () => {
   if (state.inSettings) closeSettings();
 });
 
+function setRailOpen(open) {
+  dom.storyRail.classList.toggle("is-open", open);
+  dom.railBackdrop.hidden = !open;
+  dom.mobileRailToggle.setAttribute("aria-expanded", String(open));
+}
+
 dom.mobileRailToggle.addEventListener("click", () => {
-  dom.storyRail.classList.toggle("is-open");
+  setRailOpen(!dom.storyRail.classList.contains("is-open"));
 });
+
+dom.railBackdrop.addEventListener("click", () => setRailOpen(false));
 
 dom.btnFetch.addEventListener("click", async () => {
   dom.btnFetch.disabled = true;
@@ -493,6 +502,10 @@ document.addEventListener("keydown", (e) => {
       e.preventDefault();
       state.storyController.saveEditsNow();
     }
+    return;
+  }
+  if (e.key === "Escape" && dom.storyRail.classList.contains("is-open")) {
+    setRailOpen(false);
     return;
   }
   if (inInput || state.inSettings) return;

@@ -396,7 +396,7 @@ export async function renderSettingsView(container, { onClose, onSaved, onToast 
       }
     }
     table.append(tbody);
-    wrap.append(table);
+    wrap.append(el("div", { className: "table-scroll" }, table));
     return wrap;
   }
 
