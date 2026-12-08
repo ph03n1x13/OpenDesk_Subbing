@@ -1,530 +1,352 @@
 """
-tests/harness.py — Lightweight Offline E2E Test Harness for OpenDesk_Subbing
-============================================================================
+tests/harness.py — Hermetic Offline E2E Harness for OpenDesk_Subbing v2
+=======================================================================
 Provides:
-- Isolated temp workspace via `use_workspace_root()` (no real logs/state touched).
-- In-memory `FakeIMAPMailbox` implementing the `imaplib.IMAP4_SSL` subset used by `poll_mailbox()`.
-- Pluggable `FakeLLMTransport` replacing `urllib.request.urlopen` for Gemini & OpenRouter.
-- Concise `.docx`, `.pdf`, `.png`, and RFC 5322 MIME email factories.
+- `DeskHarness`: isolated temp workspace (`use_workspace_root()`), seeded
+  `config.json` & `.env`, `FakeIMAPMailbox`, `FakeLLMTransport` (`httpx.MockTransport`),
+  and FastAPI `TestClient` factory.
+- Binary fixture builders (`make_docx_bytes`, `make_pdf_bytes`, `make_png_bytes`,
+  `make_email_bytes`) with zero external files or network calls.
 """
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, field
-from email import encoders
-from email.mime.base import MIMEBase
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
+from contextlib import ExitStack
+import copy
+from email.message import EmailMessage
 import io
 import json
 from pathlib import Path
-import random
 import re
 import tempfile
 from typing import Any, Callable
 from unittest.mock import patch
-import urllib.error
 
 import docx
+from fastapi.testclient import TestClient
+import httpx
 try:
     import pymupdf
 except ImportError:  # pragma: no cover
     import fitz as pymupdf  # type: ignore[no-redef]
 
-from pipeline.batch_scheduler import (
-    commit_staged_slice_from_manual_agent,
-    stage_next_slice_for_manual_agent,
-)
-from pipeline.config_loader import DEFAULT_CONFIG, ConfigManager
-from pipeline.ledger import ArchiveLedger
-from pipeline.utils import WorkspacePaths, atomic_write_text, ensure_workspace_Skeleton, use_workspace_root
-import run_pipeline
-
-PR_BLOCK_RE = re.compile(
-    r"<<<PR_START\s*\|([^>]+)>>>\s*\n(.*?)\n<<<PR_END(?:\s*\|[^>]*)?>>>",
-    re.DOTALL,
-)
+from pipeline.config import DEFAULT_CONFIG, load_secrets, save_config
+from pipeline.scheduler import run_cycle
+from pipeline.store import DeskStore
+from pipeline.utils import ensure_runtime_dirs, use_workspace_root
+from pipeline.web import create_app
 
 
 # ---------------------------------------------------------------------------
-# 1. DOCUMENT, IMAGE & MIME EMAIL FACTORIES
+# 1. BINARY FIXTURE BUILDERS
 # ---------------------------------------------------------------------------
-def make_docx_bytes(
-    paragraphs: list[str],
-    *,
-    header_text: str = "",
-    tables: list[list[list[str]]] | None = None,
-) -> bytes:
-    """Create an in-memory `.docx` document and return its raw bytes."""
-    doc = docx.Document()
-    if header_text:
-        doc.sections[0].header.paragraphs[0].text = header_text
-    for para in paragraphs:
-        doc.add_paragraph(para)
-    for grid in tables or []:
-        if not grid:
+def make_docx_bytes(paragraphs: list[str], tables: list[list[list[str]]] | None = None) -> bytes:
+    d = docx.Document()
+    for p in paragraphs:
+        d.add_paragraph(p)
+    for tbl_rows in tables or []:
+        if not tbl_rows:
             continue
-        tbl = doc.add_table(rows=len(grid), cols=len(grid[0]))
-        for r_idx, row in enumerate(grid):
+        tbl = d.add_table(rows=len(tbl_rows), cols=len(tbl_rows[0]))
+        for r_idx, row in enumerate(tbl_rows):
             for c_idx, val in enumerate(row):
                 tbl.cell(r_idx, c_idx).text = val
     buf = io.BytesIO()
-    doc.save(buf)
+    d.save(buf)
     return buf.getvalue()
 
 
-def make_docx(
-    path: Path,
-    paragraphs: list[str],
-    *,
-    header_text: str = "",
-    tables: list[list[list[str]]] | None = None,
-) -> Path:
-    """Write a `.docx` document to `path`."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(make_docx_bytes(paragraphs, header_text=header_text, tables=tables))
-    return path
-
-
-def make_pdf_bytes(text: str) -> bytes:
-    """Create an in-memory selectable-text `.pdf` via PyMuPDF."""
+def make_pdf_bytes(pages: list[str]) -> bytes:
     pdf = pymupdf.open()
-    page = pdf.new_page()
-    rect = pymupdf.Rect(50, 50, 550, 780)
-    page.insert_textbox(rect, text, fontsize=11)
-    data = pdf.tobytes()
+    for text in pages:
+        page = pdf.new_page()
+        if text:
+            page.insert_text((50, 72), text, fontsize=11)
+    raw = pdf.tobytes()
     pdf.close()
-    return data
+    return raw
 
 
-def make_png_bytes(width: int, height: int, fill_rgb: tuple[int, int, int] = (60, 110, 80)) -> bytes:
-    """Create a valid PNG image (>=250x250 uses noisy RGB samples so file size > 15 KB)."""
-    if width >= 250 and height >= 250:
-        rng = random.Random(fill_rgb[0] * 1000 + fill_rgb[1] * 100 + fill_rgb[2] + width)
-        raw_samples = rng.randbytes(width * height * 3)
-        pix = pymupdf.Pixmap(pymupdf.csRGB, width, height, raw_samples, False)
-    else:
-        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, width, height), False)
-        pix.clear_with(fill_rgb[0])
-    return pix.tobytes("png")
+def make_png_bytes(width: int = 800, height: int = 600, color: tuple[int, int, int] = (30, 120, 90), min_kb: int = 20) -> bytes:
+    """Create a valid PNG guaranteed to meet `min_kb` (using subtle pixel noise if needed)."""
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, width, height), False)
+    r, g, b = color
+    pix.clear_with(r)
+    raw = pix.tobytes("png")
+    if len(raw) < min_kb * 1024:
+        # Build varied pixel rows so PNG deflate stays above min_kb cleanly
+        buf = bytearray(width * height * 3)
+        for y in range(height):
+            base = y * width * 3
+            for x in range(width):
+                pos = base + x * 3
+                buf[pos] = (r + (x * 7 + y * 13)) % 256
+                buf[pos + 1] = (g + (x * 11 + y * 5)) % 256
+                buf[pos + 2] = (b + (x * 3 + y * 17)) % 256
+        pix2 = pymupdf.Pixmap(pymupdf.csRGB, width, height, bytes(buf), False)
+        raw = pix2.tobytes("png")
+    return raw
 
 
-def build_mime_email(
+def make_email_bytes(
     *,
     sender: str,
     subject: str,
-    body: str = "",
-    html_body: str = "",
-    attachments: list[tuple[Any, ...]] | None = None,
+    body_text: str = "",
+    body_html: str = "",
     message_id: str | None = None,
-    date: str = "Tue, 08 Dec 2026 10:00:00 +0600",
+    attachments: list[tuple[str, bytes, str]] | None = None,
 ) -> bytes:
-    """
-    Build a genuine RFC 5322 MIME email.
-    Each attachment tuple supports:
-      (filename, payload_bytes, maintype, subtype[, disposition[, cid]])
-    """
-    msg = MIMEMultipart("mixed")
+    msg = EmailMessage()
     msg["From"] = sender
-    msg["To"] = "pr.desk@newsroom.org"
+    msg["To"] = "desk@newsroom.org"
     msg["Subject"] = subject
-    msg["Date"] = date
-    msg["Message-ID"] = message_id or f"<msg-{random.randint(100000, 999999)}@newsroom.org>"
+    msg["Date"] = "Wed, 09 Dec 2026 09:00:00 +0600"
+    if message_id:
+        msg["Message-ID"] = message_id
 
-    if html_body:
-        alt = MIMEMultipart("alternative")
-        alt.attach(MIMEText(body or " ", "plain", "utf-8"))
-        alt.attach(MIMEText(html_body, "html", "utf-8"))
-        msg.attach(alt)
+    if body_html:
+        msg.set_content(body_text or "See HTML.")
+        msg.add_alternative(body_html, subtype="html")
     else:
-        msg.attach(MIMEText(body, "plain", "utf-8"))
+        msg.set_content(body_text or "")
 
-    for spec in attachments or []:
-        filename, payload, maintype, subtype = spec[0], spec[1], spec[2], spec[3]
-        disposition = spec[4] if len(spec) > 4 else "attachment"
-        cid = spec[5] if len(spec) > 5 else ""
-        part = MIMEBase(maintype, subtype)
-        part.set_payload(payload)
-        encoders.encode_base64(part)
-        part.add_header("Content-Disposition", disposition, filename=filename)
-        if cid:
-            part.add_header("Content-ID", f"<{cid.strip('<>')}>")
-        msg.attach(part)
-
+    for fname, payload, mime in attachments or []:
+        maintype, _, subtype = mime.partition("/")
+        msg.add_attachment(
+            payload,
+            maintype=maintype or "application",
+            subtype=subtype or "octet-stream",
+            filename=fname,
+        )
     return msg.as_bytes()
 
 
 # ---------------------------------------------------------------------------
 # 2. IN-MEMORY FAKE IMAP SERVER
 # ---------------------------------------------------------------------------
-@dataclass
-class _StoredMessage:
-    uid: str
-    raw_bytes: bytes
-    header_bytes: bytes
-
-
 class FakeIMAPMailbox:
-    """In-memory IMAP mailbox capturing protocol interactions for offline tests."""
+    """Drop-in mock for `imaplib.IMAP4_SSL` supporting UID SEARCH, batched HEADER peek & BODY.PEEK[]."""
 
-    def __init__(self) -> None:
+    def __init__(self, uidvalidity: str = "1001") -> None:
+        self.uidvalidity = uidvalidity
+        self.messages: dict[str, bytes] = {}
         self._next_uid = 1
-        self.uidvalidity = "1001"
-        self.messages: list[_StoredMessage] = []
-        self.selected_readonly: list[bool] = []
-        self.fetch_queries: list[str] = []
-        self.fetch_calls: list[tuple[list[str], str]] = []
-        self.moved_uids: dict[str, list[str]] = {}
-        self.expunged = False
-        self.uid_expunged: list[str] = []
-        self.capabilities: tuple[bytes, ...] = (b"IMAP4REV1", b"UIDPLUS")
+        self.logged_in = False
+        self.selected_readonly: bool | None = None
+        self.capabilities = (b"IMAP4REV1", b"UIDPLUS")
 
-    def add_email(self, raw_bytes: bytes) -> int:
-        uid = self._next_uid
+    def add_message(self, raw_bytes: bytes) -> str:
+        uid = str(self._next_uid)
         self._next_uid += 1
-        sep = b"\r\n\r\n" if b"\r\n\r\n" in raw_bytes else b"\n\n"
-        header_bytes = raw_bytes.split(sep, 1)[0] + b"\r\n"
-        self.messages.append(_StoredMessage(uid=str(uid), raw_bytes=raw_bytes, header_bytes=header_bytes))
+        self.messages[uid] = raw_bytes
         return uid
 
-    def connect(self, *args: Any, **kwargs: Any) -> _FakeIMAPClient:
-        return _FakeIMAPClient(self)
+    def make_client(self, *_args: Any, **_kwargs: Any) -> "FakeIMAPMailbox":
+        return self
 
-
-class _FakeIMAPClient:
-    def __init__(self, mailbox: FakeIMAPMailbox) -> None:
-        self.mailbox = mailbox
-
-    @property
-    def capabilities(self) -> tuple[bytes, ...]:
-        return self.mailbox.capabilities
-
-    def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
+    def login(self, _user: str, _pw: str) -> tuple[str, list[bytes]]:
+        self.logged_in = True
         return "OK", [b"Logged in"]
 
-    def select(self, folder: str = "INBOX", readonly: bool = False) -> tuple[str, list[bytes]]:
-        self.mailbox.selected_readonly.append(readonly)
-        return "OK", [str(len(self.mailbox.messages)).encode("ascii")]
+    def select(self, _folder: str = "INBOX", readonly: bool = True) -> tuple[str, list[bytes]]:
+        self.selected_readonly = readonly
+        return "OK", [str(len(self.messages)).encode()]
 
     def response(self, code: str) -> tuple[str, list[bytes]]:
-        if code == "UIDVALIDITY":
-            return code, [self.mailbox.uidvalidity.encode("ascii")]
-        return code, []
+        if code.upper() == "UIDVALIDITY":
+            return "UIDVALIDITY", [self.uidvalidity.encode()]
+        return code, [b""]
 
     def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
         cmd = command.upper()
         if cmd == "SEARCH":
-            uids = " ".join(m.uid for m in self.mailbox.messages).encode("ascii")
-            return "OK", [uids]
+            return "OK", [" ".join(self.messages.keys()).encode()]
         if cmd == "FETCH":
-            uid_str = args[0].decode("ascii") if isinstance(args[0], bytes) else str(args[0])
-            req_uids = [u.strip() for u in uid_str.split(",") if u.strip()]
-            query = str(args[1])
-            self.mailbox.fetch_queries.append(query)
-            self.mailbox.fetch_calls.append((req_uids, query))
-            is_hdr = "HEADER" in query.upper()
-            out_items: list[Any] = []
-            for idx, msg in enumerate(self.mailbox.messages, start=1):
-                if msg.uid in req_uids:
-                    payload = msg.header_bytes if is_hdr else msg.raw_bytes
-                    out_items.append((f"{idx} (UID {msg.uid} {query})".encode("ascii"), payload))
-                    out_items.append(b")")
-            return "OK", out_items
-        if cmd == "COPY":
-            uid_str = args[0].decode("ascii") if isinstance(args[0], bytes) else str(args[0])
-            dest = str(args[1]).strip('"')
-            self.mailbox.moved_uids.setdefault(dest, []).append(uid_str)
-            return "OK", [b"COPY completed"]
-        if cmd == "STORE":
-            return "OK", [b"STORE completed"]
-        if cmd == "EXPUNGE":
-            uid_arg = args[0].decode("ascii") if isinstance(args[0], bytes) else str(args[0])
-            self.mailbox.uid_expunged.extend(u.strip() for u in uid_arg.split(",") if u.strip())
-            return "OK", [b"UID EXPUNGE completed"]
-        return "BAD", [b"Unsupported command"]
-
-    def create(self, folder: str) -> tuple[str, list[bytes]]:
-        return "OK", [b"Created"]
-
-    def subscribe(self, folder: str) -> tuple[str, list[bytes]]:
-        return "OK", [b"Subscribed"]
-
-    def expunge(self) -> tuple[str, list[bytes]]:
-        self.mailbox.expunged = True
-        return "OK", [b""]
+            uid_arg = args[0]
+            spec = str(args[1]).upper()
+            uid_str = uid_arg.decode() if isinstance(uid_arg, (bytes, bytearray)) else str(uid_arg)
+            uid_list = [u.strip() for u in uid_str.split(",") if u.strip()]
+            out: list[Any] = []
+            for u in uid_list:
+                raw = self.messages.get(u)
+                if raw is None:
+                    continue
+                if "HEADER.FIELDS" in spec:
+                    hdr_only = raw.split(b"\r\n\r\n", 1)[0].split(b"\n\n", 1)[0] + b"\r\n\r\n"
+                    out.append((f"1 (UID {u} BODY[HEADER.FIELDS] {{{len(hdr_only)}}}".encode(), hdr_only))
+                else:
+                    out.append((f"1 (UID {u} BODY[] {{{len(raw)}}}".encode(), raw))
+            return "OK", out
+        return "OK", []
 
     def logout(self) -> tuple[str, list[bytes]]:
         return "BYE", [b"Logged out"]
 
 
 # ---------------------------------------------------------------------------
-# 3. FAKE HTTP LLM TRANSPORT (GEMINI + OPENROUTER)
+# 3. STRUCTURED JSON FAKE LLM TRANSPORT (`httpx.MockTransport`)
 # ---------------------------------------------------------------------------
-@dataclass
-class _FakeHTTPResponse:
-    status: int
-    payload: dict[str, Any]
-
-    def read(self) -> bytes:
-        return json.dumps(self.payload).encode("utf-8")
-
-    def __enter__(self) -> _FakeHTTPResponse:
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        return None
-
-
-def _default_story_responder(batch_prompt: str, provider: str, model: str) -> str:
-    blocks: list[str] = []
-    for match in PR_BLOCK_RE.finditer(batch_prompt):
-        meta: dict[str, str] = {}
-        for part in match.group(1).split("|"):
-            if ":" in part:
-                k, v = part.split(":", 1)
-                meta[k.strip().lower()] = v.strip()
-        item_id = meta.get("id", "01")
-        ticket = meta.get("ticket", f"PR-TEST-{item_id}")
-        lang = meta.get("lang", "en")
-        raw_body = " ".join(match.group(2).split())
-        snippet = " ".join(raw_body.split()[:35])
-
-        bn_flag = (
-            "\n- Verify name: Md Shafiqul Islam (মোঃ শফিকুল ইসলাম), Joint Secretary"
-            if lang == "bn"
-            else ""
-        )
-        blocks.append(
-            f"<<<OUT_START | id: {item_id} | ticket: {ticket}>>>\n"
-            f"Edited release {ticket} delivers British English copy\n\n"
-            f"DHAKA — {snippet}, said a press release.\n\n"
-            f"The organisation confirmed the programme met all reporting targets.\n\n"
-            f"<statistics>\n"
-            f"- Reported allocation: Tk5,000 crore at 7 per cent interest (Source: PR)\n"
-            f"</statistics>\n\n"
-            f"---\n"
-            f"TO CHECK / MISSING DATA & FLAGS:\n"
-            f"- Verify release date in source copy.{bn_flag}\n"
-            f"<<<OUT_END | id: {item_id}>>>"
-        )
-    return "\n\n".join(blocks)
-
-
-@dataclass
 class FakeLLMTransport:
-    """Offline `urllib.request.urlopen` replacement simulating Gemini and OpenRouter."""
+    """Configurable `httpx.MockTransport` returning Structured JSON responses."""
 
-    calls: list[dict[str, Any]] = field(default_factory=list)
-    _queued_errors: list[tuple[str, str | None, int, str]] = field(default_factory=list)
-    _queued_outputs: deque[str] = field(default_factory=deque)
-    _queued_payloads: list[tuple[str, str | None, dict[str, Any]]] = field(default_factory=list)
-    _responder: Callable[[str, str, str], str] = _default_story_responder
+    def __init__(
+        self,
+        responder: Callable[[str, str, list[dict[str, Any]], dict[str, Any]], tuple[int, dict[str, Any]]] | None = None,
+    ) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._responder = responder
 
-    def queue_http_error(
+    def _default_responder(
         self,
         provider: str,
-        code: int,
-        detail: str = "rate limited",
-        *,
-        model: str | None = None,
-    ) -> None:
-        """Fail the next matching request with `urllib.error.HTTPError`."""
-        self._queued_errors.append((provider.lower(), model, code, detail))
-
-    def queue_raw_output(self, raw_text: str) -> None:
-        """Return `raw_text` on the next successful LLM call instead of the default responder."""
-        self._queued_outputs.append(raw_text)
-
-    def queue_raw_payload(
-        self,
-        provider: str,
-        payload: dict[str, Any],
-        *,
-        model: str | None = None,
-    ) -> None:
-        """Return a custom JSON response envelope for the next matching request."""
-        self._queued_payloads.append((provider.lower(), model, payload))
-
-    def set_responder(self, fn: Callable[[str, str, str], str]) -> None:
-        self._responder = fn
-
-    def urlopen(self, req: Any, timeout: float = 0, context: Any = None) -> _FakeHTTPResponse:
-        url = req.full_url
-        body = json.loads(req.data.decode("utf-8"))
-
-        if "generativelanguage.googleapis.com" in url:
-            provider = "gemini"
-            model = url.split("/models/", 1)[1].split(":", 1)[0]
-            batch_prompt = body["contents"][0]["parts"][0]["text"]
-            system_instruction = body["systemInstruction"]["parts"][0]["text"]
-        else:
-            provider = "openrouter"
-            model = body["model"]
-            system_instruction = body["messages"][0]["content"]
-            batch_prompt = body["messages"][1]["content"]
-
-        self.calls.append(
-            {
-                "provider": provider,
-                "model": model,
-                "url": url,
-                "headers": {k.lower(): v for k, v in req.header_items()},
-                "body": body,
-                "system_instruction": system_instruction,
-                "batch_prompt": batch_prompt,
-            }
-        )
-
-        for idx, (err_prov, err_model, code, detail) in enumerate(self._queued_errors):
-            if err_prov == provider and (err_model is None or err_model == model):
-                self._queued_errors.pop(idx)
-                raise urllib.error.HTTPError(
-                    url,
-                    code,
-                    detail,
-                    hdrs=None,  # type: ignore[arg-type]
-                    fp=io.BytesIO(detail.encode("utf-8")),
-                )
-
-        for idx, (p_prov, p_model, raw_payload) in enumerate(self._queued_payloads):
-            if p_prov == provider and (p_model is None or p_model == model):
-                self._queued_payloads.pop(idx)
-                return _FakeHTTPResponse(status=200, payload=raw_payload)
-
-        if self._queued_outputs:
-            out_text = self._queued_outputs.popleft()
-        else:
-            out_text = self._responder(batch_prompt, provider, model)
-
+        model: str,
+        press_releases: list[dict[str, Any]],
+        _req_json: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        stories = []
+        for pr in press_releases:
+            tid = pr["ticket_id"]
+            subj = pr.get("subject") or "Press release update"
+            lang = pr.get("language") or "en"
+            flags = (
+                ["Verify name: Md Shafiqul Islam (মোঃ শফিকুল ইসলাম), Joint Secretary"]
+                if lang == "bn"
+                else []
+            )
+            stories.append(
+                {
+                    "ticket_id": tid,
+                    "headline": f"Edited British English headline for {tid}: {subj[:45]}",
+                    "subhead": "",
+                    "body_paragraphs": [
+                        f"DHAKA — An organisation announced a major programme in British English covering {subj}, said a press release.",
+                        "Officials confirmed the investment reached Tk5,000 crore with a 9 per cent annual target across Bangladesh.",
+                    ],
+                    "statistics": ["Tk5,000 crore total programme outlay", "9 per cent annual growth target"],
+                    "to_check": flags,
+                }
+            )
+        content_str = json.dumps({"stories": stories}, ensure_ascii=False)
         if provider == "gemini":
-            payload = {
-                "candidates": [{"content": {"parts": [{"text": out_text}]}, "finishReason": "STOP"}],
+            return 200, {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": content_str}]}}],
                 "usageMetadata": {"promptTokenCount": 420, "candidatesTokenCount": 210},
             }
-        else:
-            payload = {
-                "choices": [{"message": {"content": out_text}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 420, "completion_tokens": 210},
-            }
-        return _FakeHTTPResponse(status=200, payload=payload)
+        return 200, {
+            "choices": [{"finish_reason": "stop", "message": {"content": content_str}}],
+            "usage": {"prompt_tokens": 420, "completion_tokens": 210},
+        }
+
+    def as_httpx_transport(self) -> httpx.MockTransport:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            req_json = json.loads(request.content.decode("utf-8"))
+            if "generativelanguage.googleapis.com" in url:
+                provider = "gemini"
+                m = re.search(r"/models/([^:]+):generateContent", url)
+                model = m.group(1) if m else "gemini-unknown"
+                user_text = req_json["contents"][0]["parts"][0]["text"]
+            else:
+                provider = "openrouter"
+                model = req_json.get("model", "openrouter-unknown")
+                user_text = req_json["messages"][1]["content"]
+
+            press_releases = json.loads(user_text).get("press_releases", [])
+            self.calls.append(
+                {
+                    "provider": provider,
+                    "model": model,
+                    "url": url,
+                    "headers": dict(request.headers),
+                    "request_json": req_json,
+                    "ticket_ids": [p["ticket_id"] for p in press_releases],
+                }
+            )
+            fn = self._responder or self._default_responder
+            status, body = fn(provider, model, press_releases, req_json)
+            return httpx.Response(status_code=status, json=body)
+
+        return httpx.MockTransport(_handler)
 
 
 # ---------------------------------------------------------------------------
-# 4. E2E PIPELINE HARNESS CONTEXT MANAGER
+# 4. COMPOSITE DESK HARNESS
 # ---------------------------------------------------------------------------
-class PipelineHarness:
-    """Self-contained isolated workspace for end-to-end CUJ tests."""
+class DeskHarness:
+    """Context manager creating a fully isolated workspace, DB, FakeIMAP, FakeLLM, and TestClient."""
 
-    def __init__(self, allowed_senders: list[str] | None = None) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name).resolve()
-        self.mailbox = FakeIMAPMailbox()
-        self.llm = FakeLLMTransport()
-        self.allowed_senders = allowed_senders or ["editor@newsroom.org", "desk@newsroom.org"]
-        self._ws_ctx: Any = None
-        self._patches: list[Any] = []
-        self.paths: WorkspacePaths | None = None
-
-    def __enter__(self) -> PipelineHarness:
-        self._ws_ctx = use_workspace_root(self.root)
-        self.paths = self._ws_ctx.__enter__()
-        ensure_workspace_Skeleton()
-
-        atomic_write_text(
-            self.paths.env_file,
-            "IMAP_HOST=imap.newsroom.test\n"
-            "IMAP_PORT=993\n"
-            "EMAIL_ADDRESS=intake@newsroom.org\n"
-            "EMAIL_PASSWORD=app-password-secret\n"
-            "IMAP_SSL_VERIFY=1\n"
-            "GEMINI_API_KEY=fake-gemini-key\n"
-            "OPENROUTER_API_KEY=fake-openrouter-key\n",
-        )
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-        cfg["filtering"]["allowed_senders"] = list(self.allowed_senders)
-        cfg["batch_trigger"]["cooldown_seconds_between_calls"] = 0
-        cfg["batch_trigger"]["daily_flush_times"] = []
-        atomic_write_text(self.paths.config_file, json.dumps(cfg, indent=2) + "\n")
-
-        self._patches = [
-            patch("pipeline.mail_intake.imaplib.IMAP4_SSL", side_effect=self.mailbox.connect),
-            patch("pipeline.llm_client.urllib.request.urlopen", side_effect=self.llm.urlopen),
-        ]
-        for p in self._patches:
-            p.start()
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        for p in reversed(self._patches):
-            p.stop()
-        if self._ws_ctx is not None:
-            self._ws_ctx.__exit__(exc_type, exc, tb)
-        self._tmp.cleanup()
-
-    def update_config(self, mutator: Callable[[dict[str, Any]], None]) -> None:
-        assert self.paths is not None
-        cfg = json.loads(self.paths.config_file.read_text(encoding="utf-8"))
-        mutator(cfg)
-        atomic_write_text(self.paths.config_file, json.dumps(cfg, indent=2) + "\n")
-
-    def receive_email(
+    def __init__(
         self,
         *,
-        sender: str = "editor@newsroom.org",
-        subject: str = "Press Release",
-        body: str = "",
-        html_body: str = "",
-        attachments: list[tuple[Any, ...]] | None = None,
-        message_id: str | None = None,
-    ) -> int:
-        raw = build_mime_email(
-            sender=sender,
-            subject=subject,
-            body=body,
-            html_body=html_body,
-            attachments=attachments,
-            message_id=message_id,
-        )
-        return self.mailbox.add_email(raw)
+        allowed_senders: list[str] | None = None,
+        batch_trigger_count: int = 5,
+        max_wait_minutes: float = 45.0,
+        gemini_key: str = "fake-gemini-key-1234",
+        openrouter_key: str = "fake-openrouter-key-5678",
+        desk_pin: str = "",
+        llm_responder: Callable[..., tuple[int, dict[str, Any]]] | None = None,
+    ) -> None:
+        self.allowed_senders = allowed_senders or ["editor@newsroom.org", "desk@newsroom.org"]
+        self.batch_trigger_count = batch_trigger_count
+        self.max_wait_minutes = max_wait_minutes
+        self.gemini_key = gemini_key
+        self.openrouter_key = openrouter_key
+        self.desk_pin = desk_pin
+        self.mailbox = FakeIMAPMailbox()
+        self.llm = FakeLLMTransport(responder=llm_responder)
+        self._stack = ExitStack()
+        self.root: Path = Path()
+        self.store: DeskStore | None = None
+        self.config: dict[str, Any] = {}
 
-    def run_cycle(self, *, skip_fetch: bool = False, force_flush: bool = False) -> int:
-        return run_pipeline.execute_single_cycle(
+    def __enter__(self) -> "DeskHarness":
+        tmp = self._stack.enter_context(tempfile.TemporaryDirectory(prefix="opendesk_v2_test_"))
+        self.root = Path(tmp).resolve()
+        self._stack.enter_context(use_workspace_root(self.root))
+        ensure_runtime_dirs()
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["filtering"]["allowed_senders"] = list(self.allowed_senders)
+        cfg["batch_trigger"]["batch_trigger_count"] = self.batch_trigger_count
+        cfg["batch_trigger"]["max_wait_minutes"] = self.max_wait_minutes
+        cfg["batch_trigger"]["cooldown_seconds_between_calls"] = 0
+        self.config = save_config(cfg)
+
+        env_lines = [
+            "IMAP_HOST=imap.fake.test",
+            "IMAP_PORT=993",
+            "EMAIL_ADDRESS=inbox@newsroom.org",
+            "EMAIL_PASSWORD=supersecretapppass",
+            "IMAP_SSL_VERIFY=1",
+            f"GEMINI_API_KEY={self.gemini_key}",
+            f"OPENROUTER_API_KEY={self.openrouter_key}",
+            f"DESK_PIN={self.desk_pin}",
+        ]
+        (self.root / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+
+        self.store = DeskStore()
+        self._stack.enter_context(patch("pipeline.intake.imaplib.IMAP4_SSL", side_effect=self.mailbox.make_client))
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self._stack.close()
+
+    def run_cycle(self, *, skip_fetch: bool = False, force_flush: bool = False) -> dict[str, Any]:
+        assert self.store is not None
+        return run_cycle(
+            config=self.config,
+            secrets=load_secrets(),
+            store=self.store,
             skip_fetch=skip_fetch,
             force_flush=force_flush,
+            transport=self.llm.as_httpx_transport(),
         )
 
-    def stage_manual(self) -> int:
-        return stage_next_slice_for_manual_agent(
-            ConfigManager().get_config(strict=True),
-            ArchiveLedger(),
+    def make_client(self, *, lan_mode: bool = False) -> TestClient:
+        app = create_app(
+            lan_mode=lan_mode,
+            enable_poller=False,
+            llm_transport=self.llm.as_httpx_transport(),
         )
-
-    def commit_manual(self, raw_out: str) -> int:
-        assert self.paths is not None
-        atomic_write_text(self.paths.batch_out_file, raw_out)
-        return commit_staged_slice_from_manual_agent(ArchiveLedger())
-
-    def ready_stories(self) -> list[Path]:
-        assert self.paths is not None
-        return sorted(
-            p for p in self.paths.ready_for_cms_dir.glob("*/*")
-            if p.is_dir() and not p.name.startswith(".")
-        )
-
-    def needs_check_dirs(self) -> list[Path]:
-        assert self.paths is not None
-        return sorted(
-            p for p in self.paths.needs_check_dir.glob("*/*")
-            if p.is_dir() and not p.name.startswith(".")
-        )
-
-    def unedited_dirs(self) -> list[Path]:
-        assert self.paths is not None
-        return sorted(
-            p for p in self.paths.unedited_dir.iterdir()
-            if p.is_dir() and not p.name.startswith(".")
-        )
-
-    def status(self) -> dict[str, Any]:
-        return ArchiveLedger().get_status_summary()
+        return TestClient(app)

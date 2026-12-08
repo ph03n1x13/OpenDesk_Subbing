@@ -1,135 +1,47 @@
-# OpenDesk_Subbing
+# OpenDesk_Subbing (v2)
 
-**Open-Source Newsroom Press Release Collection, Deduplication & Free-Tier AI Copy-Editing Pipeline**
+Open-source newsroom press-release intake, zero-token deduplication, British English AI copy-editing, and **local Web Subbing Desk**.
 
-`OpenDesk_Subbing` automates the repetitive intake side of a digital newsroom without sacrificing human editorial control:
-1. **Collects** press releases (`.docx`, `.doc`, `.pdf`, `.txt`, `.rtf`, `.odt`, or plain email bodies) and press photos (`.jpg`, `.jpeg`, `.png`, `.webp`) from whitelisted email addresses over read-only IMAP (`BODY.PEEK`—never touches unread flags in your inbox).
-2. **Isolates & Cleans** each PR with its exact unedited photos (automatically dropping tiny email signature logos and picking the **English version first** when an email attaches English + Bangla + PDF duplicates).
-3. **Deduplicates at `0` LLM Tokens** across 4 gates—catching exact re-forwards, cross-format duplicates (`A.docx` vs `C.pdf`, automatically rescuing any new attached photos!), and rewritten same-event PRs (`A.docx` vs `B.docx`, parking `B` in `needs_check/` and adding a crimson **`CAUTION` banner above the headline** in `A`'s `.docx` while preserving any edits made below it and leaving `_clean.txt` untouched).
-4. **Batches Smartly (`X = 5` PRs or `45m` Timeout)** into **1 stateless Free-Tier API request** (Google Gemini Free Tier + OpenRouter Free Tier failover)—cutting token usage by **~86%** and stretching daily Free-Tier request caps **5x further**.
-5. **Delivers Human-Ready Story Folders** (`workspace/ready_for_cms/YYYY-MM-DD/001_<Headline>/`) containing a formatted newsroom `.docx`, a pure story-only `_clean.txt` for 1-click CMS paste, and the unedited press photos ready for your photo desk.
+## What It Does
+1. **Read-Only IMAP Collection (`BODY.PEEK`)** — Polls a newsroom inbox without marking messages read; enforces sender whitelists, blacklists, and forwarded `Fwd:` header inspection.
+2. **Zero-Token Extraction & Screening** — Extracts `.docx`, `.pdf`, `.txt`, and legacy `.doc`/`.rtf`/`.odt` (via optional headless LibreOffice); selects **English first** (with UTF-8 Bengali fallback); drops tiny email signature icons; quarantines Bijoy/scanned PDFs with attachments intact so sub-editors can salvage them in the UI.
+3. **4-Gate Local Deduplication (`0` LLM tokens)** — Tracks IMAP UID, Message-ID, SHA-256, 4-word bottom-k shingle containment (rescuing unseen press photos from cross-format duplicates), and English/Bengali same-event anchor overlap (linking re-angled PRs live with side-by-side comparison).
+4. **Structured JSON Free-Tier Editing** — Batches waiting PRs (`X=5` or `45m` timeout or daily flush slots) into 1 stateless HTTPS call using native Structured JSON Output (Google Gemini Free Tier with OpenRouter Free failover), following [`style_guide.md`](style_guide.md).
+5. **Minimalist Local Web Desk** — Single-command FastAPI + SQLite (`state/desk.db`) + zero-build UI (`web/`):
+   - Inbox queue with search (`/`), keyboard navigation (`j`/`k`), and Light/Dark toggle.
+   - Borderless inline editor with autosave, **1-click Copy for CMS** (`Ctrl/Cmd+Shift+C`), interactive `TO CHECK` checklist, **Split Source | Edited** comparison, live **Related PR** compare banner, single-story **Re-edit**, and **Manual Upload PR**.
+   - On-demand **`.docx`** (A4 dual-script `Times New Roman` + `Nirmala UI` with Caution/Stats/Flags boxes) and **`.zip`** export.
+   - Browser-based **Settings** for IMAP (with live connection test), API keys, filters, and `style_guide.md`.
 
----
+## Quickstart
 
-## 3-Step Quickstart
-
-### Prerequisites
-- **Python 3.10+**
-- **LibreOffice** *(optional, only needed to convert legacy Word 97–2003 `.doc` / `.rtf` files; `.docx` and `.pdf` work out of the box)*
-  - Ubuntu/Debian: `sudo apt install libreoffice-writer-nogui`
-  - macOS: `brew install --cask libreoffice`
-  - Windows: Install LibreOffice (`OpenDesk_Subbing` auto-detects `C:\Program Files\LibreOffice\...`)
-
-### Step 1: Bootstrap in One Command
 ```bash
-# Linux / macOS
+# 1. One-step setup (creates .venv, installs dependencies, creates .env & config.json)
 python3 run_pipeline.py --setup
 
-# Windows (PowerShell / CMD)
-python run_pipeline.py --setup
-```
-*(If you use **[OpenCode](https://opencode.ai)** or another AI coding agent, simply open the folder and run `/setup`.)*
-
-### Step 2: Add Secrets in `.env` (Gitignored)
-Open `.env` and fill in your mailbox credentials plus at least one Free-Tier API key:
-```ini
-IMAP_HOST=imap.gmail.com
-IMAP_PORT=993
-EMAIL_ADDRESS=pr.inbox@example.com
-EMAIL_PASSWORD=your_16_char_app_password
-IMAP_SSL_VERIFY=1
-
-GEMINI_API_KEY=your_google_ai_studio_free_key
-OPENROUTER_API_KEY=optional_openrouter_free_key
+# 2. Launch the local Web Desk (opens http://127.0.0.1:8765 automatically)
+python3 run_pipeline.py
 ```
 
-### Step 3: Set Whitelisted Senders in `config.json` (Gitignored)
-Open `config.json` and list the email addresses allowed to submit/forward PRs:
-```json
-"filtering": {
-  "allowed_senders": [
-    "editor@example.com",
-    "business.desk@example.com"
-  ]
-}
-```
-Verify everything is ready:
-```bash
-python3 run_pipeline.py --doctor
-```
+Configure your IMAP mailbox, whitelisted senders, and Gemini/OpenRouter API key directly in the **Settings** tab (or edit `.env` and `config.json`).
 
----
+## CLI Commands
 
-## Everyday Commands (`run_pipeline.py`)
-
-`run_pipeline.py` automatically finds and uses `.venv`—you do **not** need to activate `.venv` manually.
-
-| Command | What It Does |
+| Command | Description |
 | :--- | :--- |
-| `python3 run_pipeline.py --once` | Runs **one atomic pass**: fetches mail, deduplicates, runs AI batch if `>= 5` PRs or `45m` elapsed, and exits. *(Recommended for Cron / Task Scheduler)* |
-| `python3 run_pipeline.py --install-cron` | Installs an automatic 3-minute recurring `--once` job in `crontab` (Linux/macOS) or `Task Scheduler` (Windows). |
-| `python3 run_pipeline.py --uninstall-cron` | Removes the scheduled background job. |
-| `python3 run_pipeline.py --daemon` | Runs continuously in the foreground (polling every `180s` until `Ctrl+C`). |
-| `python3 run_pipeline.py --flush-now` | Fetches mail and **immediately edits all waiting PRs** in `unedited/` (ignores `X = 5` and `45m` timer). |
-| `python3 run_pipeline.py --status` | Shows waiting PR count, wait timer, today's packaged stories, skipped duplicates, and Free-Tier API calls/tokens used today. |
+| `python3 run_pipeline.py` | Launch local Web Desk on `http://127.0.0.1:8765` with background polling |
+| `python3 run_pipeline.py --lan` | Share on newsroom LAN (`0.0.0.0:8765`) gated by a shared Desk PIN (`DESK_PIN` in `.env` or auto-generated 6-digit PIN) |
+| `python3 run_pipeline.py --port 9000 --no-open` | Custom port without auto-opening a browser tab |
+| `python3 run_pipeline.py --once` | Run one headless fetch + conditional batch cycle and exit |
+| `python3 run_pipeline.py --flush-now` | Fetch mail and immediately edit all queued PRs |
+| `python3 run_pipeline.py --no-fetch` | Skip IMAP polling (use with `--serve`, `--once`, or `--flush-now`) |
+| `python3 run_pipeline.py --status` | Print queue counts and today's Free-Tier API usage |
+| `python3 run_pipeline.py --doctor` | Verify Python packages, LibreOffice, `.env`, and `config.json` |
 
-*(On Windows, replace `python3` with `python`.)*
+## Testing
 
-### Optional OpenCode Slash Commands
-If OpenCode is installed on the machine:
-- `/setup` — Bootstrap `.venv`, configs, and run diagnostics.
-- `/pr-status` — Inspect live queue and today's Free-Tier API usage.
-- `/pr-flush` — Force-flush all queued PRs immediately.
-- `/edit-prs` — Interactively edit queued PRs inside OpenCode TUI (pauses with a prompt if a buried hard-news angle is spotted).
-
----
-
-## Where Human Editors Work (`workspace/`)
-
-```text
-workspace/
-├── ready_for_cms/                                    # <-- SUB-EDITORS & PHOTO DESK WORK HERE
-│   └── 2026-12-04/
-│       └── 001_Prime_Bank_signs_MoU_with_Toyo_Auto/
-│           ├── Prime_Bank_signs_MoU_with_Toyo_Auto.docx        # Review doc (Headline, Body, Stats, TO CHECK)
-│           ├── Prime_Bank_signs_MoU_with_Toyo_Auto_clean.txt   # Story-only text for instant CMS copy-paste
-│           ├── 00_EMAIL_BODY_NOTE.txt                          # Shown ONLY if sender wrote captions/notes in mail
-│           ├── photo_01_signing_ceremony.jpg                   # Exact unedited high-res photo(s) for this PR
-│           └── source/                                         # Raw original attachments + 00_EMAIL_CONTEXT.txt
-│
-├── needs_check/                                      # <-- HUMAN EXCEPTION QUEUE
-│   └── 2026-12-04/
-│       ├── CHECK_Unreadable_or_Bijoy_PR/             # Bijoy-only / scanned image PDF + its photos + 00_WHY_FLAGGED.txt
-│       └── RELATED_TO_001_Partner_Agency_PR/         # Re-angled PR of Story #001 (001's .docx gets a top CAUTION box!)
-│
-└── uploaded_to_cms/                                  # Drag finished folders here after uploading to your CMS
+```bash
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
-> **Safe Disk Cleanup:** You can move or delete old folders from `ready_for_cms/` or `uploaded_to_cms/` anytime. `state/archive_ledger.db` (~300 KB/year) permanently remembers every processed email and text fingerprint so deleted stories are **never** re-downloaded.
-
----
-
-## Key `config.json` Settings Cheat Sheet
-
-`config.json` is hot-reloaded on every cycle—edit it anytime without restarting:
-
-- **`filtering.allowed_senders`**: Only emails from these addresses are accepted.
-- **`filtering.blocked_senders` / `blocked_domains` / `blocked_subject_keywords`**: Always override whitelist (also checks inner `Fwd:` headers when `inspect_forwarded_headers: true`).
-- **`intake_and_conversion.prioritise_english`**: When `true`, picks English `.docx`/`.pdf` over Bengali versions in multi-file emails.
-- **`batch_trigger.batch_trigger_count`**: Number of unique PRs (`X`, default `5`) required in `workspace/unedited/` before calling the AI.
-- **`batch_trigger.max_wait_minutes`**: Maximum wait (`45` minutes default) before flushing fewer than `X` PRs so late-evening stories never wait overnight.
-- **`llm_providers.model_chain`**: Ordered Free-Tier model failover list (`gemini-2.5-flash` $\rightarrow$ `gemini-2.5-flash-lite` $\rightarrow$ `openrouter/free`).
-- **`style_guide.md`**: Plain Markdown newsroom stylebook—edit rules anytime to adjust house style.
-
----
-
-## Deeper Documentation & Tests
-- **[`PROJECT_EXECUTIVE_OVERVIEW.md`](./PROJECT_EXECUTIVE_OVERVIEW.md)** — Executive summary, Free-Tier token/quota math, and 4-gate duplicate/repetition guide.
-- **[`TECHNICAL_ARCHITECTURE.md`](./TECHNICAL_ARCHITECTURE.md)** — Module specs, SQLite WAL schema, shingle/anchor formulas, and state machine.
-- **Run Offline Test Suite:**
-  ```bash
-  python3 -m unittest discover -s tests -v
-  ```
-
-## License
-Released under the [MIT License](./LICENSE).
+All unit, FastAPI REST API, LAN PIN auth, and end-to-end CUJ tests run completely offline in ~1.5s using isolated temporary workspaces.

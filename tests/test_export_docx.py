@@ -1,226 +1,89 @@
-"""
-tests/test_export_docx.py — Focused Unit Tests for `pipeline/export_docx.py`
-==============================================================================
-"""
+"""tests/test_export_docx.py — Unit tests for on-demand A4 .docx, clean CMS text & .zip bundles."""
 
 from __future__ import annotations
 
-from pathlib import Path
-import tempfile
+import io
 import unittest
-from unittest.mock import patch
+import zipfile
 
 import docx
-from docx.oxml.ns import qn
 
 from pipeline.export_docx import (
-    build_newsroom_docx,
-    format_clean_cms_text,
-    parse_edited_txt,
-    upsert_caution_box_in_docx,
-    write_story_outputs,
+    BANGLA_FONT,
+    CAUTION_BOX_TITLE,
+    LATIN_FONT,
+    build_clean_cms_text,
+    build_newsroom_docx_bytes,
+    build_story_zip_bytes,
 )
+from pipeline.utils import save_blob
+from tests.harness import DeskHarness, make_png_bytes
 
 
 class ExportDocxTests(unittest.TestCase):
-    def test_parse_edited_txt_with_subhead_stats_and_wrapped_flags(self) -> None:
-        raw = (
-            "# Central bank trims policy rate by 50 basis points\n"
-            "First easing move since 2024 targets SME liquidity\n\n"
-            "DHAKA — Bangladesh Bank lowered its benchmark repo rate to 9.5 per cent on "
-            "Wednesday, citing moderating food inflation.\n\n"
-            "Commercial lenders welcomed the decision.\n\n"
-            "<statistics>\n"
-            "- Policy repo rate: 9.5 per cent, down 50 bps (Source: Bangladesh Bank)\n"
-            "- SME credit target: Tk12,000 crore\n"
-            "  for FY2026-27\n"
-            "</statistics>\n\n"
-            "---\n"
-            "TO CHECK / MISSING DATA & FLAGS:\n"
-            "- Verify spelling: Md Shafiqul Islam (মোঃ শফিকুল ইসলাম),\n"
-            "  Executive Director\n"
-        )
-        story = parse_edited_txt(raw)
-        self.assertEqual(story.headline, "Central bank trims policy rate by 50 basis points")
-        self.assertEqual(story.subhead, "First easing move since 2024 targets SME liquidity")
-        self.assertEqual(len(story.paragraphs), 2)
-        self.assertEqual(len(story.statistics), 2)
-        self.assertIn("for FY2026-27", story.statistics[1])
-        self.assertEqual(len(story.flags), 1)
-        self.assertIn("মোঃ শফিকুল ইসলাম", story.flags[0])
+    def _story(self) -> dict:
+        return {
+            "id": "PR-20261209-001",
+            "seq_num": 1,
+            "headline": "Apex Green Bank signs Tk5,000 crore solar pact",
+            "subhead": "Facility targets 120 export factories",
+            "body_paragraphs": [
+                "DHAKA — Apex Green Bank signed a Tk5,000 crore rooftop solar agreement on Wednesday, said a press release.",
+                "The programme aims to cut factory energy costs by 9 per cent over three years.",
+            ],
+            "statistics": ["Tk5,000 crore total financing", "9 per cent energy cost reduction"],
+            "flags": ["Verify spelling: Md Shafiqul Islam (মোঃ শফিকুল ইসলাম), Joint Secretary"],
+            "email_body_note": "Photo caption: Managing Director speaking at the signing.",
+        }
 
-        clean_txt = format_clean_cms_text(story)
-        self.assertIn("Central bank trims policy rate", clean_txt)
-        self.assertNotIn("KEY STATISTICS", clean_txt)
-        self.assertNotIn("<statistics>", clean_txt)
-        self.assertNotIn("TO CHECK", clean_txt)
+    def test_clean_cms_text_excludes_stats_and_flags(self) -> None:
+        clean = build_clean_cms_text(self._story())
+        self.assertIn("Apex Green Bank signs Tk5,000 crore solar pact", clean)
+        self.assertIn("Facility targets 120 export factories", clean)
+        self.assertIn("DHAKA — Apex Green Bank", clean)
+        self.assertNotIn("KEY STATISTICS", clean)
+        self.assertNotIn("TO CHECK", clean)
+        self.assertNotIn("শফিকুল", clean)
 
-    def test_build_newsroom_docx_orders_caution_first_and_sets_dual_script_fonts(self) -> None:
-        raw = (
-            "Port authority upgrades cargo scanner\n\n"
-            "CHATTOGRAM — Chattogram Port Authority installed two container scanners on "
-            "Tuesday, said a press release.\n\n"
-            "---\n"
-            "TO CHECK / MISSING DATA & FLAGS:\n"
-            "- Verify name: Kamrul Hasan (কামরুল হাসান)\n"
-        )
-        story = parse_edited_txt(raw)
-        caution = [
+    def test_docx_includes_caution_box_and_dual_script_fonts(self) -> None:
+        related = [
             {
-                "related_filename": "Partner_PR.docx",
-                "sender": "desk@newsroom.org",
-                "needs_check_rel_path": "workspace/needs_check/2026-12-08/RELATED_TO_001_Partner",
+                "id": "PR-20261209-002",
+                "primary_filename": "B_SolarGrid.docx",
+                "sender": "agency@pr.example",
+                "quarantine_reason": "Same-event anchor overlap 78%",
             }
         ]
-        doc = build_newsroom_docx(story, caution_notes=caution, clean=False)
+        raw_docx = build_newsroom_docx_bytes(self._story(), related_stories=related)
+        doc = docx.Document(io.BytesIO(raw_docx))
 
-        # First block element in document body must be the CAUTION table (before headline paragraph)
-        body_children = [el.tag.split("}")[-1] for el in doc.element.body if el.tag.endswith(("p", "tbl"))]
-        self.assertEqual(body_children[0], "tbl")
-        self.assertIn("CAUTION", doc.tables[0].cell(0, 0).text)
-        self.assertIn("Partner_PR.docx", doc.tables[0].cell(0, 0).text)
+        # 3 callout tables: CAUTION (top), KEY STATISTICS, TO CHECK
+        self.assertEqual(len(doc.tables), 3)
+        self.assertIn(CAUTION_BOX_TITLE, doc.tables[0].cell(0, 0).text)
+        self.assertIn("B_SolarGrid.docx", doc.tables[0].cell(0, 0).text)
+        self.assertIn("KEY STATISTICS", doc.tables[1].cell(0, 0).text)
+        self.assertIn("TO CHECK", doc.tables[2].cell(0, 0).text)
 
-        # Verify Bengali script run uses `Nirmala UI` in the bottom TO CHECK table
-        flags_cell = doc.tables[-1].cell(0, 0)
-        bn_fonts = [
-            run._r.find(qn("w:rPr")).find(qn("w:rFonts")).get(qn("w:ascii"))
-            for para in flags_cell.paragraphs
-            for run in para.runs
-            if "কামরুল" in run.text
-        ]
-        self.assertEqual(bn_fonts, ["Nirmala UI"])
+        # Verify Bengali span uses Nirmala UI and Latin uses Times New Roman
+        flags_cell = doc.tables[2].cell(0, 0)
+        fonts_seen = {(r.text.strip(), r.font.name) for p in flags_cell.paragraphs for r in p.runs if r.text.strip()}
+        self.assertTrue(any("শফিকুল" in txt and fn == BANGLA_FONT for txt, fn in fonts_seen))
+        self.assertTrue(any("Verify spelling" in txt and fn == LATIN_FONT for txt, fn in fonts_seen))
 
-    def test_write_story_outputs_writes_docx_and_clean_txt(self) -> None:
-        raw = (
-            "Textile exporters report 11 per cent order growth\n\n"
-            "DHAKA — Knitwear exporters recorded 11 per cent order growth in November, "
-            "said a press release.\n\n"
-            "---\n"
-            "TO CHECK / MISSING DATA & FLAGS:\n"
-            "- None: all facts consistent.\n"
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            docx_path = root / "story.docx"
-            clean_path = root / "story_clean.txt"
-            write_story_outputs(raw, docx_path=docx_path, clean_txt_path=clean_path)
-
-            self.assertTrue(docx_path.is_file())
-            self.assertTrue(clean_path.is_file())
-            self.assertNotIn("TO CHECK", clean_path.read_text(encoding="utf-8"))
-            loaded = docx.Document(str(docx_path))
-            self.assertEqual(loaded.paragraphs[0].text, "Textile exporters report 11 per cent order growth")
-
-    def test_upsert_caution_box_preserves_human_edits_and_replaces_in_place(self) -> None:
-        raw = (
-            "Port authority expands night shifts\n\n"
-            "CHATTOGRAM — Chattogram Port Authority expanded night gate shifts on Tuesday, "
-            "said a press release.\n\n"
-            "---\n"
-            "TO CHECK / MISSING DATA & FLAGS:\n"
-            "- None: all facts consistent.\n"
-        )
-        note1 = {
-            "related_filename": "B1.docx",
-            "sender": "desk@newsroom.org",
-            "needs_check_rel_path": "workspace/needs_check/2026-12-08/RELATED_TO_001_B1",
-        }
-        note2 = {
-            "related_filename": "B2.docx",
-            "sender": "editor@newsroom.org",
-            "needs_check_rel_path": "workspace/needs_check/2026-12-08/RELATED_TO_001_B2",
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            docx_path = Path(tmp) / "story.docx"
-            write_story_outputs(raw, docx_path=docx_path)
-
-            # Simulate human sub-editor editing headline & adding a paragraph
-            edited_doc = docx.Document(str(docx_path))
-            edited_doc.paragraphs[0].text = "Human-edited headline: Port expands shifts"
-            edited_doc.add_paragraph("Human sub-editor added quote.")
-            edited_doc.save(str(docx_path))
-
-            upsert_caution_box_in_docx(docx_path, [note1])
-            after1 = docx.Document(str(docx_path))
-            children1 = [el.tag.split("}")[-1] for el in after1.element.body if el.tag.endswith(("p", "tbl"))]
-            self.assertEqual(children1[0], "tbl")
-            self.assertIn("B1.docx", after1.tables[0].cell(0, 0).text)
-            para_texts1 = [p.text for p in after1.paragraphs]
-            self.assertIn("Human-edited headline: Port expands shifts", para_texts1)
-            self.assertIn("Human sub-editor added quote.", para_texts1)
-
-            # Second update replaces the top CAUTION table cleanly without duplicating boxes or spacers
-            upsert_caution_box_in_docx(docx_path, [note1, note2])
-            after2 = docx.Document(str(docx_path))
-            children2 = [el.tag.split("}")[-1] for el in after2.element.body if el.tag.endswith(("p", "tbl"))]
-            self.assertEqual(children2[:2], ["tbl", "p"])
-            caution_tables = [t for t in after2.tables if "CAUTION" in t.cell(0, 0).text]
-            self.assertEqual(len(caution_tables), 1)
-            self.assertIn("B1.docx", caution_tables[0].cell(0, 0).text)
-            self.assertIn("B2.docx", caution_tables[0].cell(0, 0).text)
-            para_texts2 = [p.text for p in after2.paragraphs]
-            self.assertIn("Human-edited headline: Port expands shifts", para_texts2)
-            self.assertIn("Human sub-editor added quote.", para_texts2)
-            self.assertEqual(para_texts2.count(""), para_texts1.count(""))
-
-    def test_failed_replace_cleans_up_part_file(self) -> None:
-        raw = (
-            "Airline adds cargo route\n\n"
-            "DHAKA — Biman added a weekly cargo flight on Monday, said a press release.\n\n"
-            "---\n"
-            "TO CHECK / MISSING DATA & FLAGS:\n"
-            "- None: all facts consistent.\n"
-        )
-        note = {
-            "related_filename": "B1.docx",
-            "sender": "desk@newsroom.org",
-            "needs_check_rel_path": "workspace/needs_check/2026-12-08/RELATED_TO_001_B1",
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            docx_path = root / "story.docx"
-            write_story_outputs(raw, docx_path=docx_path)
-
-            with patch.object(Path, "replace", side_effect=PermissionError("locked by Word")):
-                with self.assertRaises(PermissionError):
-                    write_story_outputs(raw, docx_path=docx_path)
-                self.assertEqual(list(root.glob("*.part")), [])
-
-                with self.assertRaises(PermissionError):
-                    upsert_caution_box_in_docx(docx_path, [note])
-                self.assertEqual(list(root.glob("*.part")), [])
-
-    def test_markdown_to_check_headers_inline_italics_and_prose_not_truncated(self) -> None:
-        raw = (
-            "**Central bank trims `Tk5,000 crore` bond plan**\n"
-            "The central bank cut its quarterly bond target on Wednesday.\n\n"
-            "### Market reaction\n"
-            "To check liquidity pressure, *treasury yields* fell by 15 basis points.\n\n"
-            "---\n"
-            "**TO CHECK / MISSING DATA & FLAGS:**\n"
-            "- Verify yield figure (বাংলা)\n"
-        )
-        story = parse_edited_txt(raw)
-        self.assertIsNone(story.subhead)
-        self.assertEqual(len(story.paragraphs), 3)
-        self.assertEqual(story.flags, ["Verify yield figure (বাংলা)"])
-
-        clean_txt = format_clean_cms_text(story)
-        self.assertNotIn("**", clean_txt)
-        self.assertNotIn("*", clean_txt)
-        self.assertNotIn("`", clean_txt)
-        self.assertNotIn("###", clean_txt)
-        self.assertNotIn("TO CHECK", clean_txt)
-        self.assertIn("To check liquidity pressure, treasury yields fell by 15 basis points.", clean_txt)
-
-        doc = build_newsroom_docx(story)
-        body_para_text = "\n".join(p.text for p in doc.paragraphs)
-        self.assertNotIn("*", body_para_text)
-        self.assertNotIn("`", body_para_text)
-        italic_runs = [
-            r.text for p in doc.paragraphs for r in p.runs if r.italic and "treasury yields" in r.text
-        ]
-        self.assertEqual(italic_runs, ["treasury yields"])
+    def test_zip_bundle_contains_docx_clean_txt_note_and_photos(self) -> None:
+        with DeskHarness():
+            png = make_png_bytes(400, 300)
+            sha, _ = save_blob(png, ".png")
+            attachments = [
+                {"id": 1, "role": "photo", "original_filename": "signing.png", "sha256": sha}
+            ]
+            raw_zip = build_story_zip_bytes(self._story(), attachments)
+            with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+                names = zf.namelist()
+                self.assertTrue(any(n.endswith(".docx") for n in names))
+                self.assertTrue(any(n.endswith("_clean.txt") for n in names))
+                self.assertTrue(any(n.endswith("00_EMAIL_BODY_NOTE.txt") for n in names))
+                self.assertTrue(any(n.endswith("photos/signing.png") for n in names))
 
 
 if __name__ == "__main__":
