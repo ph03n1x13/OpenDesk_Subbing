@@ -274,6 +274,19 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(set_resp.status_code, 200)
             self.assertTrue(set_resp.json()["diagnostics"]["config_error"])
 
+    def test_favicon_svg_and_index_brand_mark(self) -> None:
+        with DeskHarness() as h:
+            client = h.make_client(lan_mode=False)
+            fav = client.get("/favicon.svg")
+            self.assertEqual(fav.status_code, 200)
+            self.assertIn("image/svg+xml", fav.headers["content-type"])
+            self.assertIn("<svg", fav.text)
+
+            idx = client.get("/")
+            self.assertEqual(idx.status_code, 200)
+            self.assertIn('href="/favicon.svg"', idx.text)
+            self.assertIn('class="brand-mark"', idx.text)
+
 
 if __name__ == "__main__":
     unittest.main()

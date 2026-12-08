@@ -762,6 +762,14 @@ def create_app(
     def serve_styles() -> FileResponse:
         return FileResponse(str(WEB_DIR / "styles.css"), media_type="text/css")
 
+    @app.get("/favicon.svg")
+    def serve_favicon() -> FileResponse:
+        return FileResponse(
+            str(WEB_DIR / "favicon.svg"),
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @app.get("/")
     def serve_index() -> FileResponse:
         return FileResponse(str(WEB_DIR / "index.html"), media_type="text/html")
