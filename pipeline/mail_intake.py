@@ -76,6 +76,22 @@ FORWARDED_FROM_RE = re.compile(
 )
 _ANGLE_ADDR_RE = re.compile(r"<([^<>\s@]+@[^<>\s@]+)>")
 _BARE_ADDR_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _format_imap_date(d: datetime.date) -> str:
+    """Format an RFC 3501 IMAP `SINCE` date (`DD-Mon-YYYY`) independent of OS locale."""
+    return f"{d.day:02d}-{IMAP_MONTHS[d.month - 1]}-{d.year:04d}"
+
+
+def _first_fetch_payload(data: Any) -> bytes | None:
+    """Scan an IMAP FETCH response list for the first payload tuple of length >= 2."""
+    if not data:
+        return None
+    for item in data:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+            return bytes(item[1])
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -677,7 +693,6 @@ def poll_mailbox(
 
     doc_exts = set(intake_cfg.get("doc_extensions", []))
     img_exts = set(intake_cfg.get("image_extensions", []))
-    skip_name_kws = intake_cfg.get("skip_attachment_name_keywords", [])
 
     ctx = ssl.create_default_context()
     if not secrets.imap_ssl_verify:
@@ -701,11 +716,18 @@ def poll_mailbox(
         uidvalidity_raw = imap.response("UIDVALIDITY")[1]
         uidvalidity = (uidvalidity_raw[0] if uidvalidity_raw and uidvalidity_raw[0] else b"0").decode()
 
-        since_str = (
+        since_str = _format_imap_date(
             datetime.date.today() - datetime.timedelta(days=lookback_days)
-        ).strftime("%d-%b-%Y")
+        )
         status, data = imap.uid("SEARCH", None, "SINCE", since_str)
-        uids = data[0].split() if (status == "OK" and data and data[0]) else []
+        if status != "OK":
+            log_event(
+                "IMAP_SEARCH_ERR",
+                f"IMAP SEARCH SINCE {since_str} failed with status={status!r}",
+                also_print=True,
+            )
+            return accepted_count
+        uids = data[0].split() if (data and data[0]) else []
 
         for uid_bytes in uids:
             uid_str = uid_bytes.decode("ascii", errors="ignore")
@@ -721,10 +743,11 @@ def poll_mailbox(
                 uid_bytes,
                 "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
             )
-            if h_status != "OK" or not h_data or not isinstance(h_data[0], tuple):
+            hdr_payload = _first_fetch_payload(h_data) if h_status == "OK" else None
+            if hdr_payload is None:
                 continue
 
-            hdr_msg = email.message_from_bytes(h_data[0][1], policy=email.policy.default)
+            hdr_msg = email.message_from_bytes(hdr_payload, policy=email.policy.default)
             msg_id = decode_mime_header(str(hdr_msg.get("Message-ID") or ""))
             outer_sender = _extract_sender_from_header(hdr_msg)
             subject = decode_mime_header(str(hdr_msg.get("Subject") or ""))
@@ -759,10 +782,11 @@ def poll_mailbox(
 
             # Step 2: Download full `BODY.PEEK[]` (never flips \Seen unread flag!)
             f_status, f_data = imap.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
-            if f_status != "OK" or not f_data or not isinstance(f_data[0], tuple):
+            full_payload = _first_fetch_payload(f_data) if f_status == "OK" else None
+            if full_payload is None:
                 continue
 
-            full_msg = email.message_from_bytes(f_data[0][1])
+            full_msg = email.message_from_bytes(full_payload)
             body_text, raw_html = extract_email_body(full_msg)
 
             # Inspect inner `Fwd:` original sender if enabled
@@ -833,9 +857,6 @@ def poll_mailbox(
                         bijoy_skipped_files.append(bj_path)
                         continue
 
-                    if any(kw in clean_fname.lower() for kw in skip_name_kws):
-                        continue
-
                     d_path = unique_file_path(staging_docs_dir, clean_fname)
                     atomic_write_bytes(d_path, payload)
                     doc_files.append(d_path)
@@ -884,11 +905,29 @@ def poll_mailbox(
         if move_folder and uids_to_move and not readonly:
             imap.create(f'"{move_folder}"')
             imap.subscribe(f'"{move_folder}"')
+            copied_uids: list[bytes] = []
             for uid_b in uids_to_move:
                 cp_stat, _ = imap.uid("COPY", uid_b, f'"{move_folder}"')
                 if cp_stat == "OK":
-                    imap.uid("STORE", uid_b, "+FLAGS", "\\Deleted")
-            imap.expunge()
+                    st_stat, _ = imap.uid("STORE", uid_b, "+FLAGS", "\\Deleted")
+                    if st_stat == "OK":
+                        copied_uids.append(uid_b)
+            if copied_uids:
+                caps = {
+                    (
+                        c.decode("ascii", errors="ignore")
+                        if isinstance(c, (bytes, bytearray))
+                        else str(c)
+                    ).upper()
+                    for c in (getattr(imap, "capabilities", ()) or ())
+                }
+                if "UIDPLUS" in caps:
+                    imap.uid("EXPUNGE", b",".join(copied_uids))
+                else:
+                    log_event(
+                        "IMAP_UIDPLUS_MISSING",
+                        f"UIDPLUS unsupported; skipping selective EXPUNGE of {len(copied_uids)} moved message(s)",
+                    )
 
     except Exception as exc:
         log_event("IMAP_ERROR", f"{type(exc).__name__}: {exc}", also_print=True)

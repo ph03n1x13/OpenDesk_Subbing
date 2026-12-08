@@ -176,6 +176,8 @@ class FakeIMAPMailbox:
         self.fetch_queries: list[str] = []
         self.moved_uids: dict[str, list[str]] = {}
         self.expunged = False
+        self.uid_expunged: list[str] = []
+        self.capabilities: tuple[bytes, ...] = (b"IMAP4REV1", b"UIDPLUS")
 
     def add_email(self, raw_bytes: bytes) -> int:
         uid = self._next_uid
@@ -192,6 +194,10 @@ class FakeIMAPMailbox:
 class _FakeIMAPClient:
     def __init__(self, mailbox: FakeIMAPMailbox) -> None:
         self.mailbox = mailbox
+
+    @property
+    def capabilities(self) -> tuple[bytes, ...]:
+        return self.mailbox.capabilities
 
     def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
         return "OK", [b"Logged in"]
@@ -226,6 +232,10 @@ class _FakeIMAPClient:
             return "OK", [b"COPY completed"]
         if cmd == "STORE":
             return "OK", [b"STORE completed"]
+        if cmd == "EXPUNGE":
+            uid_arg = args[0].decode("ascii") if isinstance(args[0], bytes) else str(args[0])
+            self.mailbox.uid_expunged.extend(u.strip() for u in uid_arg.split(",") if u.strip())
+            return "OK", [b"UID EXPUNGE completed"]
         return "BAD", [b"Unsupported command"]
 
     def create(self, folder: str) -> tuple[str, list[bytes]]:
