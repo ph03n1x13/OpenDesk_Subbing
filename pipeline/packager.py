@@ -26,7 +26,7 @@ import re
 import shutil
 from typing import Any
 
-from .export_docx import write_story_outputs
+from .export_docx import upsert_caution_box_in_docx, write_story_outputs
 from .ledger import ArchiveLedger
 from .utils import (
     NEEDS_CHECK_DIR,
@@ -333,8 +333,9 @@ def apply_retroactive_caution_to_packaged_pr(
     """
     Called when `A` was ALREADY edited & moved to `workspace/ready_for_cms/` earlier
     in the day, and a related same-event `B.docx` arrives hours later!
-    Rebuilds `A`'s `.docx` from `source/edited_raw.txt` in `< 50 ms` (`0` LLM tokens)
-    so the crimson `CAUTION` box appears right above `A`'s Headline immediately.
+    Prepends/updates the crimson `CAUTION` box directly inside `A`'s existing `.docx`
+    to preserve human copy-edits, falling back to `source/edited_raw.txt` only if
+    the `.docx` file is missing.
     """
     out_dir_str = pr_row["output_dir"] if pr_row else None
     out_docx_str = pr_row["output_docx_path"] if pr_row else None
@@ -344,19 +345,22 @@ def apply_retroactive_caution_to_packaged_pr(
     out_dir = Path(out_dir_str)
     out_docx = Path(out_docx_str)
     raw_saved = out_dir / "source" / "edited_raw.txt"
-    if not out_dir.is_dir() or not raw_saved.is_file():
+    if not out_dir.is_dir() or (not out_docx.is_file() and not raw_saved.is_file()):
         # Editor may have already dragged `A`'s folder to `uploaded_to_cms/`
         return False
 
     try:
-        raw_edited_text = raw_saved.read_text(encoding="utf-8")
-        write_story_outputs(
-            raw_edited_text,
-            docx_path=out_docx,
-            clean_txt_path=None,  # Keep `_clean.txt` untouched & pure
-            caution_notes=caution_notes,
-            fallback_title=out_docx.stem,
-        )
+        if out_docx.is_file():
+            upsert_caution_box_in_docx(out_docx, caution_notes)
+        else:
+            raw_edited_text = raw_saved.read_text(encoding="utf-8")
+            write_story_outputs(
+                raw_edited_text,
+                docx_path=out_docx,
+                clean_txt_path=None,  # Keep `_clean.txt` untouched & pure
+                caution_notes=caution_notes,
+                fallback_title=out_docx.stem,
+            )
         _write_root_caution_marker(out_dir, caution_notes)
         log_event(
             "RETRO_CAUTION",

@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import docx
 from docx.oxml.ns import qn
@@ -16,6 +17,7 @@ from pipeline.export_docx import (
     build_newsroom_docx,
     format_clean_cms_text,
     parse_edited_txt,
+    upsert_caution_box_in_docx,
     write_story_outputs,
 )
 
@@ -108,6 +110,85 @@ class ExportDocxTests(unittest.TestCase):
             self.assertNotIn("TO CHECK", clean_path.read_text(encoding="utf-8"))
             loaded = docx.Document(str(docx_path))
             self.assertEqual(loaded.paragraphs[0].text, "Textile exporters report 11 per cent order growth")
+
+    def test_upsert_caution_box_preserves_human_edits_and_replaces_in_place(self) -> None:
+        raw = (
+            "Port authority expands night shifts\n\n"
+            "CHATTOGRAM — Chattogram Port Authority expanded night gate shifts on Tuesday, "
+            "said a press release.\n\n"
+            "---\n"
+            "TO CHECK / MISSING DATA & FLAGS:\n"
+            "- None: all facts consistent.\n"
+        )
+        note1 = {
+            "related_filename": "B1.docx",
+            "sender": "desk@newsroom.org",
+            "needs_check_rel_path": "workspace/needs_check/2026-12-08/RELATED_TO_001_B1",
+        }
+        note2 = {
+            "related_filename": "B2.docx",
+            "sender": "editor@newsroom.org",
+            "needs_check_rel_path": "workspace/needs_check/2026-12-08/RELATED_TO_001_B2",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            docx_path = Path(tmp) / "story.docx"
+            write_story_outputs(raw, docx_path=docx_path)
+
+            # Simulate human sub-editor editing headline & adding a paragraph
+            edited_doc = docx.Document(str(docx_path))
+            edited_doc.paragraphs[0].text = "Human-edited headline: Port expands shifts"
+            edited_doc.add_paragraph("Human sub-editor added quote.")
+            edited_doc.save(str(docx_path))
+
+            upsert_caution_box_in_docx(docx_path, [note1])
+            after1 = docx.Document(str(docx_path))
+            children1 = [el.tag.split("}")[-1] for el in after1.element.body if el.tag.endswith(("p", "tbl"))]
+            self.assertEqual(children1[0], "tbl")
+            self.assertIn("B1.docx", after1.tables[0].cell(0, 0).text)
+            para_texts1 = [p.text for p in after1.paragraphs]
+            self.assertIn("Human-edited headline: Port expands shifts", para_texts1)
+            self.assertIn("Human sub-editor added quote.", para_texts1)
+
+            # Second update replaces the top CAUTION table cleanly without duplicating boxes or spacers
+            upsert_caution_box_in_docx(docx_path, [note1, note2])
+            after2 = docx.Document(str(docx_path))
+            children2 = [el.tag.split("}")[-1] for el in after2.element.body if el.tag.endswith(("p", "tbl"))]
+            self.assertEqual(children2[:2], ["tbl", "p"])
+            caution_tables = [t for t in after2.tables if "CAUTION" in t.cell(0, 0).text]
+            self.assertEqual(len(caution_tables), 1)
+            self.assertIn("B1.docx", caution_tables[0].cell(0, 0).text)
+            self.assertIn("B2.docx", caution_tables[0].cell(0, 0).text)
+            para_texts2 = [p.text for p in after2.paragraphs]
+            self.assertIn("Human-edited headline: Port expands shifts", para_texts2)
+            self.assertIn("Human sub-editor added quote.", para_texts2)
+            self.assertEqual(para_texts2.count(""), para_texts1.count(""))
+
+    def test_failed_replace_cleans_up_part_file(self) -> None:
+        raw = (
+            "Airline adds cargo route\n\n"
+            "DHAKA — Biman added a weekly cargo flight on Monday, said a press release.\n\n"
+            "---\n"
+            "TO CHECK / MISSING DATA & FLAGS:\n"
+            "- None: all facts consistent.\n"
+        )
+        note = {
+            "related_filename": "B1.docx",
+            "sender": "desk@newsroom.org",
+            "needs_check_rel_path": "workspace/needs_check/2026-12-08/RELATED_TO_001_B1",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docx_path = root / "story.docx"
+            write_story_outputs(raw, docx_path=docx_path)
+
+            with patch.object(Path, "replace", side_effect=PermissionError("locked by Word")):
+                with self.assertRaises(PermissionError):
+                    write_story_outputs(raw, docx_path=docx_path)
+                self.assertEqual(list(root.glob("*.part")), [])
+
+                with self.assertRaises(PermissionError):
+                    upsert_caution_box_in_docx(docx_path, [note])
+                self.assertEqual(list(root.glob("*.part")), [])
 
 
 if __name__ == "__main__":

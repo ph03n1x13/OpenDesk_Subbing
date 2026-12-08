@@ -53,6 +53,10 @@ COLOR_STATS_TITLE = RGBColor(0x1E, 0x3A, 0x5F)    # Newsroom navy
 COLOR_FLAGS_TITLE = RGBColor(0x92, 0x40, 0x0E)    # Warm editorial amber
 COLOR_BOX_TEXT = RGBColor(0x1F, 0x29, 0x37)
 
+CAUTION_BOX_TITLE = (
+    "CAUTION — RELATED SAME-EVENT PR IN NEEDS_CHECK (REVIEW BEFORE PUBLISHING)"
+)
+
 
 @dataclass
 class EditedStory:
@@ -291,6 +295,21 @@ def _style_callout_cell(
     tc_pr.append(tc_mar)
 
 
+def _format_caution_items(caution_notes: list[dict[str, str]]) -> list[str]:
+    """Format same-event caution entries consistently for both initial and in-place `.docx` builds."""
+    caution_items: list[str] = []
+    for note in caution_notes:
+        b_file = note.get("related_filename", "attachment")
+        b_sender = note.get("sender", "unknown sender")
+        b_folder = note.get("needs_check_rel_path", "workspace/needs_check/")
+        caution_items.append(
+            f"Related PR detected: '{b_file}' (from {b_sender}) covers this same event from a "
+            f"different angle and was placed in '{b_folder}'. Review it for extra quotes, "
+            f"figures, or angles before publishing."
+        )
+    return caution_items
+
+
 def _add_editorial_box(
     doc: docx.document.Document,
     *,
@@ -302,7 +321,7 @@ def _add_editorial_box(
     title_color: RGBColor,
     add_top_spacer: bool = True,
     add_bottom_spacer: bool = False,
-) -> None:
+) -> tuple[docx.table.Table, docx.text.paragraph.Paragraph | None]:
     """Render a 1x1 styled editorial callout box inside `doc`."""
     if add_top_spacer:
         spacer = doc.add_paragraph()
@@ -349,10 +368,13 @@ def _add_editorial_box(
         else:
             add_formatted_text(p, item, 10.5, bold=False, color_rgb=COLOR_BOX_TEXT)
 
+    after_spacer: docx.text.paragraph.Paragraph | None = None
     if add_bottom_spacer:
         after_spacer = doc.add_paragraph()
         after_spacer.paragraph_format.space_before = Pt(2)
         after_spacer.paragraph_format.space_after = Pt(8)
+
+    return table, after_spacer
 
 
 def build_newsroom_docx(
@@ -384,20 +406,10 @@ def build_newsroom_docx(
 
     # 0. Pre-Heading Caution Box (when a related same-event PR `B.docx` was sent to `needs_check/`)
     if not clean and caution_notes:
-        caution_items: list[str] = []
-        for note in caution_notes:
-            b_file = note.get("related_filename", "attachment")
-            b_sender = note.get("sender", "unknown sender")
-            b_folder = note.get("needs_check_rel_path", "workspace/needs_check/")
-            caution_items.append(
-                f"Related PR detected: '{b_file}' (from {b_sender}) covers this same event from a "
-                f"different angle and was placed in '{b_folder}'. Review it for extra quotes, "
-                f"figures, or angles before publishing."
-            )
         _add_editorial_box(
             doc,
-            title="CAUTION — RELATED SAME-EVENT PR IN NEEDS_CHECK (REVIEW BEFORE PUBLISHING)",
-            items=caution_items,
+            title=CAUTION_BOX_TITLE,
+            items=_format_caution_items(caution_notes),
             bg_hex="FEF2F2",
             accent_hex="DC2626",
             border_hex="FCA5A5",
@@ -469,6 +481,66 @@ def build_newsroom_docx(
     return doc
 
 
+def _save_docx_atomically(doc: docx.document.Document, docx_path: Path) -> None:
+    """Save `doc` via a `.part` sibling, verify it, and atomically replace `docx_path`."""
+    docx_path.parent.mkdir(parents=True, exist_ok=True)
+    part_docx = docx_path.with_name(f".{docx_path.name}.part")
+    try:
+        doc.save(str(part_docx))
+        if not part_docx.is_file() or part_docx.stat().st_size == 0:
+            raise OSError(f"Failed verifying saved Word document: {docx_path.name}")
+        part_docx.replace(docx_path)
+    finally:
+        part_docx.unlink(missing_ok=True)
+
+
+def upsert_caution_box_in_docx(
+    docx_path: Path,
+    caution_notes: list[dict[str, str]],
+) -> None:
+    """
+    Prepend or replace the top-of-page crimson `CAUTION` callout box directly inside
+    an existing `.docx` file, preserving all human sub-editor copy-edits.
+    """
+    if not caution_notes:
+        return
+
+    doc = docx.Document(str(docx_path))
+    body = doc.element.body
+    body_children = [el for el in body if not el.tag.endswith("}sectPr")]
+
+    if (
+        body_children
+        and doc.tables
+        and body_children[0] is doc.tables[0]._tbl
+        and "CAUTION — RELATED SAME-EVENT PR" in doc.tables[0].cell(0, 0).text
+    ):
+        if (
+            len(body_children) > 1
+            and body_children[1].tag == qn("w:p")
+            and "".join(body_children[1].itertext()).strip() == ""
+        ):
+            body.remove(body_children[1])
+        body.remove(body_children[0])
+
+    table, after_spacer = _add_editorial_box(
+        doc,
+        title=CAUTION_BOX_TITLE,
+        items=_format_caution_items(caution_notes),
+        bg_hex="FEF2F2",
+        accent_hex="DC2626",
+        border_hex="FCA5A5",
+        title_color=COLOR_CAUTION_TITLE,
+        add_top_spacer=False,
+        add_bottom_spacer=True,
+    )
+    body.insert(0, table._tbl)
+    if after_spacer is not None:
+        body.insert(1, after_spacer._p)
+
+    _save_docx_atomically(doc, docx_path)
+
+
 def write_story_outputs(
     raw_edited_text: str,
     *,
@@ -483,13 +555,7 @@ def write_story_outputs(
     """
     story = parse_edited_txt(raw_edited_text, fallback_title=fallback_title)
     doc = build_newsroom_docx(story, caution_notes=caution_notes, clean=False)
-
-    docx_path.parent.mkdir(parents=True, exist_ok=True)
-    part_docx = docx_path.with_name(f".{docx_path.name}.part")
-    doc.save(str(part_docx))
-    if not part_docx.is_file() or part_docx.stat().st_size == 0:
-        raise OSError(f"Failed verifying saved Word document: {docx_path.name}")
-    part_docx.replace(docx_path)
+    _save_docx_atomically(doc, docx_path)
 
     if clean_txt_path is not None:
         clean_content = format_clean_cms_text(story)
