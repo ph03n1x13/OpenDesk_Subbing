@@ -24,6 +24,7 @@ from .dedup import (
     shingle_containment,
 )
 from .extractor import detect_language
+from .store_schema import VALID_STATUSES, _loads_list, _row_to_story_dict, init_database
 from .utils import (
     find_blob_path,
     get_paths,
@@ -33,28 +34,6 @@ from .utils import (
     sha256_text,
     today_str,
 )
-
-VALID_STATUSES = {"QUEUED", "READY", "PUBLISHED", "NEEDS_CHECK", "RELATED", "ARCHIVED"}
-
-
-def _loads_list(raw: str | None) -> list[Any]:
-    if not raw:
-        return []
-    try:
-        val = json.loads(raw)
-        return val if isinstance(val, list) else []
-    except Exception:
-        return []
-
-
-def _row_to_story_dict(row: sqlite3.Row) -> dict[str, Any]:
-    d = dict(row)
-    d["body_paragraphs"] = _loads_list(d.pop("body_paragraphs_json", "[]"))
-    d["statistics"] = _loads_list(d.pop("statistics_json", "[]"))
-    d["flags"] = _loads_list(d.pop("flags_json", "[]"))
-    d["checked_flags"] = _loads_list(d.pop("checked_flags_json", "[]"))
-    d["editor_edited"] = bool(d.get("editor_edited", 0))
-    return d
 
 
 class DeskStore:
@@ -81,130 +60,7 @@ class DeskStore:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS kv_state (
-                    key             TEXT PRIMARY KEY,
-                    value_json      TEXT NOT NULL,
-                    updated_at      TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS daily_counters (
-                    day_date        TEXT PRIMARY KEY,
-                    last_seq        INTEGER NOT NULL DEFAULT 0
-                );
-
-                CREATE TABLE IF NOT EXISTS seen_emails (
-                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                    imap_key        TEXT NOT NULL UNIQUE,
-                    message_id      TEXT,
-                    sender          TEXT NOT NULL,
-                    forwarded_from  TEXT,
-                    subject         TEXT,
-                    received_at     TEXT NOT NULL,
-                    disposition     TEXT NOT NULL,
-                    story_id        TEXT,
-                    created_at      TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_seen_emails_msgid ON seen_emails(message_id);
-
-                CREATE TABLE IF NOT EXISTS stories (
-                    id                   TEXT PRIMARY KEY,
-                    day_date             TEXT NOT NULL,
-                    seq_num              INTEGER NOT NULL,
-                    status               TEXT NOT NULL,
-                    related_to_id        TEXT REFERENCES stories(id) ON DELETE SET NULL,
-                    source_type          TEXT NOT NULL DEFAULT 'email',
-                    sender               TEXT NOT NULL,
-                    forwarded_from       TEXT,
-                    subject              TEXT NOT NULL,
-                    received_at          TEXT NOT NULL,
-                    primary_filename     TEXT,
-                    detected_language    TEXT,
-                    word_count           INTEGER NOT NULL DEFAULT 0,
-                    email_body_note      TEXT NOT NULL DEFAULT '',
-                    raw_text             TEXT NOT NULL DEFAULT '',
-                    quarantine_reason    TEXT NOT NULL DEFAULT '',
-                    file_sha256          TEXT,
-                    norm_text_sha256     TEXT,
-                    shingles_json        TEXT,
-                    anchors_json         TEXT,
-                    headline             TEXT NOT NULL DEFAULT '',
-                    subhead              TEXT NOT NULL DEFAULT '',
-                    body_paragraphs_json TEXT NOT NULL DEFAULT '[]',
-                    statistics_json      TEXT NOT NULL DEFAULT '[]',
-                    flags_json           TEXT NOT NULL DEFAULT '[]',
-                    checked_flags_json   TEXT NOT NULL DEFAULT '[]',
-                    editor_edited        INTEGER NOT NULL DEFAULT 0,
-                    retry_count          INTEGER NOT NULL DEFAULT 0,
-                    llm_provider         TEXT NOT NULL DEFAULT '',
-                    llm_model            TEXT NOT NULL DEFAULT '',
-                    created_at           TEXT NOT NULL,
-                    edited_at            TEXT,
-                    published_at         TEXT,
-                    updated_at           TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_stories_status     ON stories(status);
-                CREATE INDEX IF NOT EXISTS idx_stories_day_date   ON stories(day_date);
-                CREATE INDEX IF NOT EXISTS idx_stories_related    ON stories(related_to_id);
-                CREATE INDEX IF NOT EXISTS idx_stories_file_sha   ON stories(file_sha256);
-                CREATE INDEX IF NOT EXISTS idx_stories_norm_sha   ON stories(norm_text_sha256);
-
-                CREATE TABLE IF NOT EXISTS story_attachments (
-                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
-                    story_id          TEXT NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
-                    role              TEXT NOT NULL,
-                    original_filename TEXT NOT NULL,
-                    mime_type         TEXT NOT NULL,
-                    sha256            TEXT NOT NULL,
-                    size_bytes        INTEGER NOT NULL,
-                    width_px          INTEGER,
-                    height_px         INTEGER,
-                    rescued_from      TEXT NOT NULL DEFAULT '',
-                    created_at        TEXT NOT NULL,
-                    UNIQUE(story_id, role, sha256)
-                );
-                CREATE INDEX IF NOT EXISTS idx_att_story ON story_attachments(story_id);
-                CREATE INDEX IF NOT EXISTS idx_att_sha   ON story_attachments(sha256);
-
-                CREATE TABLE IF NOT EXISTS llm_batches (
-                    batch_id        TEXT PRIMARY KEY,
-                    provider        TEXT NOT NULL,
-                    model           TEXT NOT NULL,
-                    pr_count        INTEGER NOT NULL,
-                    input_words     INTEGER NOT NULL,
-                    est_input_tok   INTEGER NOT NULL,
-                    est_output_tok  INTEGER NOT NULL,
-                    http_status     INTEGER NOT NULL,
-                    duration_ms     INTEGER NOT NULL,
-                    success         INTEGER NOT NULL DEFAULT 1,
-                    error_message   TEXT NOT NULL DEFAULT '',
-                    created_at      TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS activity_log (
-                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                    stage           TEXT NOT NULL,
-                    message         TEXT NOT NULL,
-                    story_id        TEXT,
-                    created_at      TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS deleted_fingerprints (
-                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                    story_id         TEXT NOT NULL,
-                    day_date         TEXT NOT NULL,
-                    file_sha256      TEXT,
-                    norm_text_sha256 TEXT,
-                    shingles_json    TEXT,
-                    deleted_at       TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_del_fp_file_sha ON deleted_fingerprints(file_sha256);
-                CREATE INDEX IF NOT EXISTS idx_del_fp_norm_sha ON deleted_fingerprints(norm_text_sha256);
-                CREATE INDEX IF NOT EXISTS idx_del_fp_day      ON deleted_fingerprints(day_date);
-                """
-            )
+            init_database(conn)
 
     # ---------------- KV State ----------------
     def kv_get(self, key: str, default: Any = None) -> Any:
@@ -333,6 +189,143 @@ class DeskStore:
             )
 
     # ---------------- Gate 3 & 4: Deduplication ----------------
+    @staticmethod
+    def _check_gate3_exact(
+        conn: sqlite3.Connection, file_sha256: str, norm_sha: str
+    ) -> DedupDecision | None:
+        exact = conn.execute(
+            """
+            SELECT id, seq_num, status
+            FROM stories
+            WHERE status NOT IN ('NEEDS_CHECK', 'RELATED')
+              AND (file_sha256 = ? OR norm_text_sha256 = ?)
+            ORDER BY created_at ASC
+            LIMIT 1
+            """,
+            (file_sha256, norm_sha),
+        ).fetchone()
+        if exact:
+            return DedupDecision(
+                kind="EXACT_OR_FORMAT_DUP",
+                matched_ticket_id=exact["id"],
+                matched_seq_num=int(exact["seq_num"]),
+                matched_status=exact["status"],
+                score=1.0,
+                reason=f"Exact SHA-256 match with {exact['id']}",
+            )
+
+        exact_del = conn.execute(
+            """
+            SELECT story_id
+            FROM deleted_fingerprints
+            WHERE file_sha256 = ? OR norm_text_sha256 = ?
+            ORDER BY deleted_at ASC
+            LIMIT 1
+            """,
+            (file_sha256, norm_sha),
+        ).fetchone()
+        if exact_del:
+            return DedupDecision(
+                kind="EXACT_OR_FORMAT_DUP",
+                matched_ticket_id=exact_del["story_id"],
+                matched_seq_num=None,
+                matched_status="DELETED",
+                score=1.0,
+                reason=f"Exact SHA-256 match with previously deleted {exact_del['story_id']}",
+            )
+        return None
+
+    @staticmethod
+    def _check_gate4a_shingles(
+        conn: sqlite3.Connection,
+        shingles: list[str],
+        shingle_cutoff: str,
+        dup_thresh: float,
+        k: int,
+    ) -> DedupDecision | None:
+        best_shingle: tuple[float, dict[str, Any] | None] = (0.0, None)
+        rows_4a = conn.execute(
+            """
+            SELECT id, seq_num, status, shingles_json
+            FROM stories
+            WHERE day_date >= ?
+              AND status NOT IN ('NEEDS_CHECK', 'RELATED')
+              AND shingles_json IS NOT NULL
+            ORDER BY created_at ASC
+            """,
+            (shingle_cutoff,),
+        ).fetchall()
+        del_rows_4a = conn.execute(
+            """
+            SELECT story_id AS id, NULL AS seq_num, 'DELETED' AS status, shingles_json
+            FROM deleted_fingerprints
+            WHERE day_date >= ?
+              AND shingles_json IS NOT NULL
+            ORDER BY deleted_at ASC
+            """,
+            (shingle_cutoff,),
+        ).fetchall()
+        for row in (*rows_4a, *del_rows_4a):
+            score = shingle_containment(shingles, _loads_list(row["shingles_json"]))
+            if score > best_shingle[0]:
+                best_shingle = (score, dict(row))
+
+        if best_shingle[1] is not None and best_shingle[0] >= dup_thresh:
+            m = best_shingle[1]
+            suffix = " (previously deleted)" if m["status"] == "DELETED" else ""
+            return DedupDecision(
+                kind="EXACT_OR_FORMAT_DUP",
+                matched_ticket_id=m["id"],
+                matched_seq_num=int(m["seq_num"]) if m["seq_num"] is not None else None,
+                matched_status=m["status"],
+                score=round(best_shingle[0], 4),
+                reason=f"{best_shingle[0]:.0%} {k}-word shingle containment match with {m['id']}{suffix}",
+            )
+        return None
+
+    @staticmethod
+    def _check_gate4b_anchors(
+        conn: sqlite3.Connection,
+        anchors: dict[str, list[str]],
+        event_cutoff: str,
+        event_thresh: float,
+    ) -> DedupDecision | None:
+        best_event: tuple[float, int, sqlite3.Row | None] = (0.0, 0, None)
+        rows_4b = conn.execute(
+            """
+            SELECT id, seq_num, status, anchors_json
+            FROM stories
+            WHERE day_date >= ?
+              AND status NOT IN ('NEEDS_CHECK', 'RELATED', 'ARCHIVED')
+              AND anchors_json IS NOT NULL
+            ORDER BY created_at ASC
+            """,
+            (event_cutoff,),
+        ).fetchall()
+        for row in rows_4b:
+            try:
+                cand_anchors = json.loads(row["anchors_json"] or "{}")
+            except Exception:
+                continue
+            ev_score, shared_ents = compute_anchor_overlap(anchors, cand_anchors)
+            if ev_score > best_event[0]:
+                best_event = (ev_score, shared_ents, row)
+
+        if best_event[2] is not None and best_event[0] >= event_thresh:
+            m = best_event[2]
+            return DedupDecision(
+                kind="SAME_EVENT_DIFF_ANGLE",
+                matched_ticket_id=m["id"],
+                matched_seq_num=int(m["seq_num"]),
+                matched_status=m["status"],
+                score=best_event[0],
+                reason=(
+                    f"Same-event anchor overlap {best_event[0]:.0%} "
+                    f"({best_event[1]} shared entities) with {m['id']}"
+                ),
+            )
+        return None
+
     def evaluate_duplication(
         self,
         *,
@@ -351,158 +344,17 @@ class DeskStore:
         shingles = compute_shingles(extracted_text, k=k)
         anchors = extract_event_anchors(extracted_text)
 
-        shingle_cutoff = (
-            datetime.date.today() - datetime.timedelta(days=shingle_days)
-        ).isoformat()
-        event_cutoff = (
-            datetime.date.today() - datetime.timedelta(days=event_days)
-        ).isoformat()
+        shingle_cutoff = (datetime.date.today() - datetime.timedelta(days=shingle_days)).isoformat()
+        event_cutoff = (datetime.date.today() - datetime.timedelta(days=event_days)).isoformat()
 
         with self._connect() as conn:
-            # Gate 3: Exact file hash or normalized text hash (includes ARCHIVED & deleted tombstones)
-            exact = conn.execute(
-                """
-                SELECT id, seq_num, status
-                FROM stories
-                WHERE status NOT IN ('NEEDS_CHECK', 'RELATED')
-                  AND (file_sha256 = ? OR norm_text_sha256 = ?)
-                ORDER BY created_at ASC
-                LIMIT 1
-                """,
-                (file_sha256, norm_sha),
-            ).fetchone()
-            if exact:
-                return (
-                    DedupDecision(
-                        kind="EXACT_OR_FORMAT_DUP",
-                        matched_ticket_id=exact["id"],
-                        matched_seq_num=int(exact["seq_num"]),
-                        matched_status=exact["status"],
-                        score=1.0,
-                        reason=f"Exact SHA-256 match with {exact['id']}",
-                    ),
-                    norm_sha,
-                    shingles,
-                    anchors,
-                )
-
-            exact_del = conn.execute(
-                """
-                SELECT story_id
-                FROM deleted_fingerprints
-                WHERE file_sha256 = ? OR norm_text_sha256 = ?
-                ORDER BY deleted_at ASC
-                LIMIT 1
-                """,
-                (file_sha256, norm_sha),
-            ).fetchone()
-            if exact_del:
-                return (
-                    DedupDecision(
-                        kind="EXACT_OR_FORMAT_DUP",
-                        matched_ticket_id=exact_del["story_id"],
-                        matched_seq_num=None,
-                        matched_status="DELETED",
-                        score=1.0,
-                        reason=f"Exact SHA-256 match with previously deleted {exact_del['story_id']}",
-                    ),
-                    norm_sha,
-                    shingles,
-                    anchors,
-                )
-
-            # Gate 4A: 4-word shingle containment (includes ARCHIVED & deleted tombstones)
-            best_shingle: tuple[float, dict[str, Any] | None] = (0.0, None)
-            rows_4a = conn.execute(
-                """
-                SELECT id, seq_num, status, shingles_json
-                FROM stories
-                WHERE day_date >= ?
-                  AND status NOT IN ('NEEDS_CHECK', 'RELATED')
-                  AND shingles_json IS NOT NULL
-                ORDER BY created_at ASC
-                """,
-                (shingle_cutoff,),
-            ).fetchall()
-            for row in rows_4a:
-                cand_shingles = _loads_list(row["shingles_json"])
-                score = shingle_containment(shingles, cand_shingles)
-                if score > best_shingle[0]:
-                    best_shingle = (score, dict(row))
-
-            del_rows_4a = conn.execute(
-                """
-                SELECT story_id AS id, NULL AS seq_num, 'DELETED' AS status, shingles_json
-                FROM deleted_fingerprints
-                WHERE day_date >= ?
-                  AND shingles_json IS NOT NULL
-                ORDER BY deleted_at ASC
-                """,
-                (shingle_cutoff,),
-            ).fetchall()
-            for row in del_rows_4a:
-                cand_shingles = _loads_list(row["shingles_json"])
-                score = shingle_containment(shingles, cand_shingles)
-                if score > best_shingle[0]:
-                    best_shingle = (score, dict(row))
-
-            if best_shingle[1] is not None and best_shingle[0] >= dup_thresh:
-                m = best_shingle[1]
-                suffix = " (previously deleted)" if m["status"] == "DELETED" else ""
-                return (
-                    DedupDecision(
-                        kind="EXACT_OR_FORMAT_DUP",
-                        matched_ticket_id=m["id"],
-                        matched_seq_num=int(m["seq_num"]) if m["seq_num"] is not None else None,
-                        matched_status=m["status"],
-                        score=round(best_shingle[0], 4),
-                        reason=f"{best_shingle[0]:.0%} {k}-word shingle containment match with {m['id']}{suffix}",
-                    ),
-                    norm_sha,
-                    shingles,
-                    anchors,
-                )
-
-            # Gate 4B: Same event, different angle
-            best_event: tuple[float, int, sqlite3.Row | None] = (0.0, 0, None)
-            rows_4b = conn.execute(
-                """
-                SELECT id, seq_num, status, anchors_json
-                FROM stories
-                WHERE day_date >= ?
-                  AND status NOT IN ('NEEDS_CHECK', 'RELATED', 'ARCHIVED')
-                  AND anchors_json IS NOT NULL
-                ORDER BY created_at ASC
-                """,
-                (event_cutoff,),
-            ).fetchall()
-            for row in rows_4b:
-                try:
-                    cand_anchors = json.loads(row["anchors_json"] or "{}")
-                except Exception:
-                    continue
-                ev_score, shared_ents = compute_anchor_overlap(anchors, cand_anchors)
-                if ev_score > best_event[0]:
-                    best_event = (ev_score, shared_ents, row)
-
-            if best_event[2] is not None and best_event[0] >= event_thresh:
-                m = best_event[2]
-                return (
-                    DedupDecision(
-                        kind="SAME_EVENT_DIFF_ANGLE",
-                        matched_ticket_id=m["id"],
-                        matched_seq_num=int(m["seq_num"]),
-                        matched_status=m["status"],
-                        score=best_event[0],
-                        reason=(
-                            f"Same-event anchor overlap {best_event[0]:.0%} "
-                            f"({best_event[1]} shared entities) with {m['id']}"
-                        ),
-                    ),
-                    norm_sha,
-                    shingles,
-                    anchors,
-                )
+            for decision in (
+                self._check_gate3_exact(conn, file_sha256, norm_sha),
+                self._check_gate4a_shingles(conn, shingles, shingle_cutoff, dup_thresh, k),
+                self._check_gate4b_anchors(conn, anchors, event_cutoff, event_thresh),
+            ):
+                if decision is not None:
+                    return decision, norm_sha, shingles, anchors
 
         return DedupDecision(kind="UNIQUE"), norm_sha, shingles, anchors
 
@@ -664,30 +516,24 @@ class DeskStore:
             ).fetchall()
         return [_row_to_story_dict(r) for r in rows]
 
-    def list_stories(
-        self,
-        *,
-        view: str = "inbox",
-        day_date: str | None = None,
-        search: str = "",
-        limit: int = 200,
-    ) -> list[dict[str, Any]]:
+    @staticmethod
+    def _build_list_where_clause(
+        view: str, day_date: str | None, search: str
+    ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
 
         v = (view or "inbox").strip().lower()
-        if v == "inbox":
-            clauses.append("s.status IN ('READY', 'NEEDS_CHECK', 'QUEUED')")
-        elif v == "ready":
-            clauses.append("s.status = 'READY'")
-        elif v == "queued":
-            clauses.append("s.status = 'QUEUED'")
-        elif v == "needs_check":
-            clauses.append("s.status IN ('NEEDS_CHECK', 'RELATED')")
-        elif v == "published":
-            clauses.append("s.status = 'PUBLISHED'")
-        elif v == "archived":
-            clauses.append("s.status = 'ARCHIVED'")
+        view_clauses = {
+            "inbox": "s.status IN ('READY', 'NEEDS_CHECK', 'QUEUED')",
+            "ready": "s.status = 'READY'",
+            "queued": "s.status = 'QUEUED'",
+            "needs_check": "s.status IN ('NEEDS_CHECK', 'RELATED')",
+            "published": "s.status = 'PUBLISHED'",
+            "archived": "s.status = 'ARCHIVED'",
+        }
+        if v in view_clauses:
+            clauses.append(view_clauses[v])
 
         if day_date == "today":
             clauses.append("s.day_date = ?")
@@ -712,35 +558,10 @@ class DeskStore:
             params.extend([like, like, like, like, like])
 
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        sql = f"""
-            SELECT
-                s.id, s.day_date, s.seq_num, s.status, s.related_to_id,
-                s.source_type, s.sender, s.subject, s.received_at,
-                s.primary_filename, s.detected_language, s.word_count,
-                s.headline, s.subhead, s.flags_json, s.checked_flags_json,
-                s.quarantine_reason, s.editor_edited, s.created_at, s.edited_at,
-                s.published_at, s.updated_at,
-                (SELECT COUNT(*) FROM story_attachments a WHERE a.story_id = s.id AND a.role = 'photo') AS photo_count,
-                (SELECT COUNT(*) FROM stories r WHERE r.related_to_id = s.id) AS related_count
-            FROM stories s
-            {where_sql}
-            ORDER BY
-                CASE s.status
-                    WHEN 'READY' THEN 0
-                    WHEN 'NEEDS_CHECK' THEN 1
-                    WHEN 'QUEUED' THEN 2
-                    WHEN 'RELATED' THEN 3
-                    WHEN 'PUBLISHED' THEN 4
-                    ELSE 5
-                END ASC,
-                s.created_at DESC
-            LIMIT ?
-        """
-        params.append(max(1, min(limit, 500)))
+        return where_sql, params
 
-        with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
-
+    @staticmethod
+    def _hydrate_story_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for r in rows:
             flags = _loads_list(r["flags_json"])
@@ -779,6 +600,45 @@ class DeskStore:
                 }
             )
         return results
+
+    def list_stories(
+        self,
+        *,
+        view: str = "inbox",
+        day_date: str | None = None,
+        search: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        where_sql, params = self._build_list_where_clause(view, day_date, search)
+        sql = f"""
+            SELECT
+                s.id, s.day_date, s.seq_num, s.status, s.related_to_id,
+                s.source_type, s.sender, s.subject, s.received_at,
+                s.primary_filename, s.detected_language, s.word_count,
+                s.headline, s.subhead, s.flags_json, s.checked_flags_json,
+                s.quarantine_reason, s.editor_edited, s.created_at, s.edited_at,
+                s.published_at, s.updated_at,
+                (SELECT COUNT(*) FROM story_attachments a WHERE a.story_id = s.id AND a.role = 'photo') AS photo_count,
+                (SELECT COUNT(*) FROM stories r WHERE r.related_to_id = s.id) AS related_count
+            FROM stories s
+            {where_sql}
+            ORDER BY
+                CASE s.status
+                    WHEN 'READY' THEN 0
+                    WHEN 'NEEDS_CHECK' THEN 1
+                    WHEN 'QUEUED' THEN 2
+                    WHEN 'RELATED' THEN 3
+                    WHEN 'PUBLISHED' THEN 4
+                    ELSE 5
+                END ASC,
+                s.created_at DESC
+            LIMIT ?
+        """
+        params.append(max(1, min(limit, 500)))
+
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return self._hydrate_story_rows(rows)
 
     def get_story_detail(self, story_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
