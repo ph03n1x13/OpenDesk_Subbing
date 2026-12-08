@@ -121,6 +121,15 @@ def run_first_time_setup() -> int:
     else:
         print("      Kept existing `config.json` untouched.", flush=True)
 
+    # Harden file permissions (0600 owner read/write ONLY) on secrets & private sender lists
+    if os.name != "nt":
+        for priv_file in (env_target, cfg_target):
+            if priv_file.is_file():
+                try:
+                    priv_file.chmod(0o600)
+                except OSError:
+                    pass
+
     print("[4/4] Initializing workspace & running environment diagnostics (--doctor)...", flush=True)
     res = subprocess.run([str(vpy), str(Path(__file__).resolve()), "--doctor"], check=False)
     print("\nSetup complete! Next steps:", flush=True)
@@ -221,16 +230,31 @@ def uninstall_os_schedule() -> int:
 # ---------------------------------------------------------------------------
 # 3. RUNTIME DIAGNOSTICS, STATUS & PIPELINE EXECUTION
 # ---------------------------------------------------------------------------
+def _mask_email(addr: str) -> str:
+    """Mask email local-part for screen-share / diagnostic log privacy (e.g. `pr***@domain.com`)."""
+    if "@" not in addr:
+        return "***"
+    local, domain = addr.split("@", 1)
+    prefix = local[:2] if len(local) >= 2 else local[:1]
+    return f"{prefix}***@{domain}"
+
+
 def run_doctor() -> int:
     """Verify workspace folders, SQLite ledger, LibreOffice, `.env`, and `config.json`."""
     from pipeline.config_loader import ConfigManager, load_secrets
     from pipeline.converter_extractor import find_libreoffice
     from pipeline.ledger import ArchiveLedger
-    from pipeline.utils import CONFIG_FILE, ENV_FILE, ensure_workspace_Skeleton
+    from pipeline.utils import (
+        CONFIG_FILE,
+        ENV_FILE,
+        ensure_workspace_Skeleton,
+        is_file_group_or_world_accessible,
+    )
 
     ensure_workspace_Skeleton()
     _ = ArchiveLedger()  # Ensures `state/archive_ledger.db` tables exist
-    cfg = ConfigManager().get_config()
+    cfg_mgr = ConfigManager()
+    cfg = cfg_mgr.get_config(strict=True)
     secrets = load_secrets()
     soffice = find_libreoffice(cfg["intake_and_conversion"].get("libreoffice_custom_path", ""))
 
@@ -240,9 +264,15 @@ def run_doctor() -> int:
     print(
         f"  LibreOffice (.doc) : {'OK (' + soffice + ')' if soffice else 'MISSING (install LibreOffice for legacy .doc/.rtf support)'}"
     )
-    print(f"  .env File          : {'Present' if ENV_FILE.is_file() else 'Missing (run --setup)'}")
+
+    env_perm_warn = (
+        " [WARNING: group/world accessible! Run: chmod 600 .env]"
+        if is_file_group_or_world_accessible(ENV_FILE)
+        else " (permissions OK)"
+    )
+    print(f"  .env File          : {'Present' + env_perm_warn if ENV_FILE.is_file() else 'Missing (run --setup)'}")
     print(
-        f"  IMAP Credentials   : {'Configured (' + secrets.email_address + ')' if secrets.has_valid_imap() else 'NOT SET (still placeholder values in .env)'}"
+        f"  IMAP Credentials   : {'Configured (' + _mask_email(secrets.email_address) + ')' if secrets.has_valid_imap() else 'NOT SET (still placeholder values in .env)'}"
     )
 
     llm_providers = []
@@ -254,15 +284,20 @@ def run_doctor() -> int:
         f"  Free-Tier LLM Keys : {', '.join(llm_providers) if llm_providers else 'NOT SET (add GEMINI_API_KEY or OPENROUTER_API_KEY in .env)'}"
     )
 
+    cfg_perm_warn = (
+        " [WARNING: group/world accessible! Run: chmod 600 config.json]"
+        if is_file_group_or_world_accessible(CONFIG_FILE)
+        else ""
+    )
     allowed = cfg["filtering"]["allowed_senders"]
     bt = cfg["batch_trigger"]
-    print(f"  config.json        : {'Present' if CONFIG_FILE.is_file() else 'Using config.example.json defaults'}")
+    print(f"  Config Source      : {cfg_mgr.describe_source()}{cfg_perm_warn}")
     print(
         f"  Whitelisted Senders: {len(allowed)} configured"
         + (" (WARNING: add real sender addresses in config.json!)" if not allowed else "")
     )
     print(
-        f"  Batch Trigger      : X = {bt['batch_trigger_count']} PRs OR {bt['max_wait_minutes']}m timeout "
+        f"  Batch Trigger      : X = {bt['batch_trigger_count']} PRs OR {bt['max_wait_minutes']:g}m timeout "
         f"(daily flushes: {', '.join(bt['daily_flush_times']) or 'none'})"
     )
     return 0
@@ -275,17 +310,19 @@ def print_status() -> int:
     from pipeline.utils import ensure_workspace_Skeleton
 
     ensure_workspace_Skeleton()
-    cfg = ConfigManager().get_config()
+    cfg_mgr = ConfigManager()
+    cfg = cfg_mgr.get_config(strict=True)
     summary = ArchiveLedger().get_status_summary()
     bt = cfg["batch_trigger"]
 
     print(f"=== OpenDesk_Subbing Status ({summary['date']}) ===")
+    print(f"  Active Config File      : {cfg_mgr.describe_source()}")
     print(
         f"  Waiting in unedited/    : {summary['waiting_in_unedited']} / {bt['batch_trigger_count']} PR(s) "
         f"({summary['waiting_words']} words)"
     )
     print(
-        f"  Oldest PR Wait Time     : {summary['oldest_wait_minutes']}m / {bt['max_wait_minutes']}m timeout"
+        f"  Oldest PR Wait Time     : {summary['oldest_wait_minutes']}m / {bt['max_wait_minutes']:g}m timeout"
     )
     print(f"  Packaged Today          : {summary['packaged_today']} story folder(s) (Total: {summary['packaged_total']})")
     print(f"  Duplicates Skipped Today: {summary['duplicates_skipped_today']} (0 LLM tokens spent)")
@@ -297,13 +334,19 @@ def print_status() -> int:
     return 0
 
 
-def execute_single_cycle(*, skip_fetch: bool = False, force_flush: bool = False) -> int:
+def execute_single_cycle(
+    *,
+    skip_fetch: bool = False,
+    force_flush: bool = False,
+    cfg_mgr: object | None = None,
+    strict_config: bool = True,
+) -> int:
     """
     Core atomic pipeline cycle (safe for both `cron` `--once` and `--daemon`):
     1. Acquires `state/pipeline.lock` (exits cleanly with 0 if another cycle is active).
-    2. Hot-reloads `config.json` & `.env`.
+    2. Validates/reloads `config.json` & `.env` (`strict=True` fails closed on startup).
     3. Polls IMAP mailbox (unless `skip_fetch=True`).
-    4. Checks batch trigger (`X = 5`, `45m` timeout, daily flush, or `force_flush`)
+    4. Checks batch trigger (`X` PRs, `Y` min timeout, daily flush, or `force_flush`)
        and runs single-shot Free-Tier editing + story-folder packaging if triggered.
     """
     from pipeline.batch_scheduler import run_pending_batches_if_triggered
@@ -313,13 +356,15 @@ def execute_single_cycle(*, skip_fetch: bool = False, force_flush: bool = False)
     from pipeline.utils import ProcessLock, ensure_workspace_Skeleton, log_event
 
     ensure_workspace_Skeleton()
+    manager = cfg_mgr if isinstance(cfg_mgr, ConfigManager) else ConfigManager()
+    # Fail closed before acquiring lock if config is broken on a strict CLI run
+    cfg = manager.get_config(strict=strict_config)
 
     with ProcessLock() as acquired:
         if not acquired:
             log_event("LOCK_BUSY", "Another OpenDesk_Subbing instance is currently running; skipping tick.", also_print=True)
             return 0
 
-        cfg = ConfigManager().get_config()
         secrets = load_secrets()
         ledger = ArchiveLedger()
 
@@ -336,22 +381,34 @@ def execute_single_cycle(*, skip_fetch: bool = False, force_flush: bool = False)
 
 
 def run_daemon_loop(*, skip_fetch: bool = False) -> int:
-    """Continuous background polling loop (`--daemon`) with hot-reloaded poll intervals."""
+    """Continuous background polling loop (`--daemon`) with fail-closed startup + safe hot-reload."""
     from pipeline.config_loader import ConfigManager
     from pipeline.utils import ensure_workspace_Skeleton, log_event
 
     ensure_workspace_Skeleton()
     cfg_mgr = ConfigManager()
+    # Validate strictly on initial boot so broken config never starts silently
+    _ = cfg_mgr.get_config(strict=True)
     log_event("DAEMON_START", "OpenDesk_Subbing continuous daemon started (Ctrl+C to stop)", also_print=True)
 
+    first_tick = True
     try:
         while True:
             try:
-                execute_single_cycle(skip_fetch=skip_fetch, force_flush=False)
+                execute_single_cycle(
+                    skip_fetch=skip_fetch,
+                    force_flush=False,
+                    cfg_mgr=cfg_mgr,
+                    strict_config=first_tick,
+                )
+                first_tick = False
             except Exception as exc:
                 log_event("CYCLE_ERROR", f"Unhandled error in daemon cycle: {exc!r}", also_print=True)
 
-            interval = max(15, int(cfg_mgr.get_config()["mailbox"].get("poll_interval_seconds", 180)))
+            interval = max(
+                15,
+                int(cfg_mgr.get_config(strict=False)["mailbox"]["poll_interval_seconds"]),
+            )
             time.sleep(interval)
     except KeyboardInterrupt:
         log_event("DAEMON_STOP", "OpenDesk_Subbing daemon stopped by user", also_print=True)
@@ -445,29 +502,36 @@ def main() -> int:
 
     # Ensure `.venv` dependencies (`python-docx` + `pymupdf`) are active for all runtime commands
     ensure_venv_for_runtime()
+    from pipeline.config_loader import ConfigError
 
-    if args.doctor:
-        return run_doctor()
-    if args.status:
-        return print_status()
-    if args.stage_manual:
-        from pipeline.batch_scheduler import stage_next_slice_for_manual_agent
-        from pipeline.config_loader import ConfigManager
-        from pipeline.ledger import ArchiveLedger
+    try:
+        if args.doctor:
+            return run_doctor()
+        if args.status:
+            return print_status()
+        if args.stage_manual:
+            from pipeline.batch_scheduler import stage_next_slice_for_manual_agent
+            from pipeline.config_loader import ConfigManager
+            from pipeline.ledger import ArchiveLedger
 
-        return stage_next_slice_for_manual_agent(ConfigManager().get_config(), ArchiveLedger())
-    if args.commit_manual:
-        from pipeline.batch_scheduler import commit_staged_slice_from_manual_agent
-        from pipeline.ledger import ArchiveLedger
+            return stage_next_slice_for_manual_agent(
+                ConfigManager().get_config(strict=True), ArchiveLedger()
+            )
+        if args.commit_manual:
+            from pipeline.batch_scheduler import commit_staged_slice_from_manual_agent
+            from pipeline.ledger import ArchiveLedger
 
-        return commit_staged_slice_from_manual_agent(ArchiveLedger())
-    if args.daemon:
-        return run_daemon_loop(skip_fetch=args.no_fetch)
-    if args.flush_now:
-        return execute_single_cycle(skip_fetch=args.no_fetch, force_flush=True)
+            return commit_staged_slice_from_manual_agent(ArchiveLedger())
+        if args.daemon:
+            return run_daemon_loop(skip_fetch=args.no_fetch)
+        if args.flush_now:
+            return execute_single_cycle(skip_fetch=args.no_fetch, force_flush=True)
 
-    # Default / `--once`: execute one clean atomic cycle
-    return execute_single_cycle(skip_fetch=args.no_fetch, force_flush=False)
+        # Default / `--once`: execute one clean atomic cycle
+        return execute_single_cycle(skip_fetch=args.no_fetch, force_flush=False)
+    except ConfigError as cerr:
+        print(f"CONFIG_ERROR: {cerr}", file=sys.stderr, flush=True)
+        return 2
 
 
 if __name__ == "__main__":
