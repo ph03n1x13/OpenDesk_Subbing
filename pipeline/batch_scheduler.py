@@ -45,10 +45,10 @@ FLUSH_STATE_FILE = STATE_DIR / "last_daily_flush.json"
 # ---------------------------------------------------------------------------
 # 1. TRIGGER EVALUATION (`X=5` COUNT OR `45m` TIMEOUT OR DAILY FLUSH)
 # ---------------------------------------------------------------------------
-def _check_daily_flush_slot(flush_times: list[str]) -> str | None:
+def _find_due_daily_flush_slot(flush_times: list[str]) -> str | None:
     """
-    Check if current local `HH:MM` has passed a configured `daily_flush_times`
-    slot (within a 15-minute window) that hasn't fired yet today.
+    Check (without persisting) whether current local `HH:MM` has passed a configured
+    `daily_flush_times` slot within a 15-minute window that hasn't fired yet today.
     """
     if not flush_times:
         return None
@@ -78,15 +78,83 @@ def _check_daily_flush_slot(flush_times: list[str]) -> str | None:
 
         # Trigger if within `[slot_minutes, slot_minutes + 15]`
         if 0 <= (now_minutes - slot_minutes) <= 15:
-            fired_today.append(slot)
-            paths.state_dir.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(
-                paths.flush_state_file,
-                json.dumps({"date": today, "slots": fired_today}, indent=2) + "\n",
-            )
             return slot
 
     return None
+
+
+def _record_daily_flush_slot(slot: str) -> None:
+    """Persist `slot` as fired today in `last_daily_flush.json`."""
+    paths = get_paths()
+    today = today_str()
+    fired_today: list[str] = []
+    if paths.flush_state_file.is_file():
+        try:
+            data = json.loads(paths.flush_state_file.read_text(encoding="utf-8"))
+            if data.get("date") == today:
+                fired_today = list(data.get("slots", []))
+        except Exception:
+            pass
+    if slot not in fired_today:
+        fired_today.append(slot)
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        paths.flush_state_file,
+        json.dumps({"date": today, "slots": fired_today}, indent=2) + "\n",
+    )
+
+
+def _check_daily_flush_slot(flush_times: list[str]) -> str | None:
+    """Find a due daily flush slot and mark it fired today."""
+    slot = _find_due_daily_flush_slot(flush_times)
+    if slot is not None:
+        _record_daily_flush_slot(slot)
+    return slot
+
+
+def _evaluate_batch_trigger_detail(
+    ready_prs: list[dict[str, Any]],
+    batch_cfg: dict[str, Any],
+    *,
+    force_flush: bool = False,
+) -> tuple[bool, str, str | None]:
+    """Evaluate batch trigger conditions without mutating daily-flush state on disk."""
+    count = len(ready_prs)
+    if count == 0:
+        return False, "No PRs waiting in workspace/unedited/", None
+
+    if force_flush:
+        return True, f"Manual --flush-now requested ({count} PR(s) waiting)", None
+
+    trigger_x = int(batch_cfg["batch_trigger_count"])
+    if count >= trigger_x:
+        return True, f"Queue reached batch_trigger_count ({count} >= {trigger_x})", None
+
+    max_wait_min = float(batch_cfg["max_wait_minutes"])
+    oldest_iso = ready_prs[0]["queued_at"]
+    oldest_dt = datetime.datetime.fromisoformat(oldest_iso)
+    waited_min = max(0.0, (datetime.datetime.now() - oldest_dt).total_seconds() / 60.0)
+    if waited_min >= max_wait_min:
+        return (
+            True,
+            f"Oldest PR ({ready_prs[0]['ticket_id']}) waited {waited_min:.1f}m >= {max_wait_min:g}m timeout",
+            None,
+        )
+
+    matched_slot = _find_due_daily_flush_slot(batch_cfg.get("daily_flush_times", []))
+    if matched_slot:
+        return (
+            True,
+            f"Scheduled daily flush time ({matched_slot}) reached with {count} waiting PR(s)",
+            matched_slot,
+        )
+
+    return (
+        False,
+        f"Waiting for batch trigger: {count}/{trigger_x} PR(s) queued "
+        f"(oldest waited {waited_min:.1f}m / {max_wait_min:g}m)",
+        None,
+    )
 
 
 def evaluate_batch_trigger(
@@ -99,36 +167,10 @@ def evaluate_batch_trigger(
     Decide whether waiting PRs in `workspace/unedited/` should be edited right now.
     Returns `(should_run, human_readable_reason)`.
     """
-    count = len(ready_prs)
-    if count == 0:
-        return False, "No PRs waiting in workspace/unedited/"
-
-    if force_flush:
-        return True, f"Manual --flush-now requested ({count} PR(s) waiting)"
-
-    trigger_x = int(batch_cfg["batch_trigger_count"])
-    if count >= trigger_x:
-        return True, f"Queue reached batch_trigger_count ({count} >= {trigger_x})"
-
-    max_wait_min = float(batch_cfg["max_wait_minutes"])
-    oldest_iso = ready_prs[0]["queued_at"]
-    oldest_dt = datetime.datetime.fromisoformat(oldest_iso)
-    waited_min = (datetime.datetime.now() - oldest_dt).total_seconds() / 60.0
-    if waited_min >= max_wait_min:
-        return (
-            True,
-            f"Oldest PR ({ready_prs[0]['ticket_id']}) waited {waited_min:.1f}m >= {max_wait_min:g}m timeout",
-        )
-
-    matched_slot = _check_daily_flush_slot(batch_cfg.get("daily_flush_times", []))
-    if matched_slot:
-        return True, f"Scheduled daily flush time ({matched_slot}) reached with {count} waiting PR(s)"
-
-    return (
-        False,
-        f"Waiting for batch trigger: {count}/{trigger_x} PR(s) queued "
-        f"(oldest waited {waited_min:.1f}m / {max_wait_min:g}m)",
+    should_run, reason, _ = _evaluate_batch_trigger_detail(
+        ready_prs, batch_cfg, force_flush=force_flush
     )
+    return should_run, reason
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +253,73 @@ def is_manual_staging_active(max_age_minutes: float = 30.0) -> bool:
     return False
 
 
+def _prune_missing_ready_prs(
+    ready_prs: list[dict[str, Any]],
+    ledger: ArchiveLedger,
+) -> list[dict[str, Any]]:
+    """Mark any queued PR whose `unedited_dir` or `primary_extracted.txt` vanished as `NEEDS_CHECK`."""
+    valid: list[dict[str, Any]] = []
+    for pr_rec in ready_prs:
+        u_dir = Path(pr_rec.get("unedited_dir") or "")
+        extracted_file = u_dir / "primary_extracted.txt"
+        if not u_dir.is_dir() or not extracted_file.is_file():
+            ticket_id = str(pr_rec["ticket_id"])
+            ledger.mark_needs_check_from_retry(ticket_id)
+            log_event(
+                "MISSING_BUNDLE",
+                f"{ticket_id} unedited files missing on disk ({u_dir}); marked NEEDS_CHECK.",
+                also_print=True,
+            )
+            continue
+        valid.append(pr_rec)
+    return valid
+
+
+def _remaining_abort_backoff_seconds() -> float:
+    """Return remaining cooldown seconds after a recent `BATCH_ABORT`, or `0.0`."""
+    backoff_file = get_paths().abort_backoff_file
+    if not backoff_file.is_file():
+        return 0.0
+    try:
+        data = json.loads(backoff_file.read_text(encoding="utf-8"))
+        retry_after = float(data.get("retry_after_ts", 0.0))
+        return max(0.0, retry_after - time.time())
+    except Exception:
+        return 0.0
+
+
+def _record_abort_backoff() -> float:
+    """Persist exponential backoff (`300s`, `600s`, ..., capped at `3600s`) after `BATCH_ABORT`."""
+    paths = get_paths()
+    failures = 1
+    if paths.abort_backoff_file.is_file():
+        try:
+            prev = json.loads(paths.abort_backoff_file.read_text(encoding="utf-8"))
+            failures = int(prev.get("consecutive_failures", 0)) + 1
+        except Exception:
+            failures = 1
+    delay_sec = float(min(3600, 300 * (2 ** (failures - 1))))
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        paths.abort_backoff_file,
+        json.dumps(
+            {
+                "consecutive_failures": failures,
+                "retry_after_ts": time.time() + delay_sec,
+                "delay_seconds": delay_sec,
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    return delay_sec
+
+
+def _clear_abort_backoff() -> None:
+    """Clear persisted `BATCH_ABORT` backoff state after a successful LLM call."""
+    get_paths().abort_backoff_file.unlink(missing_ok=True)
+
+
 # ---------------------------------------------------------------------------
 # 3. AUTOMATED SINGLE-SHOT BATCH RUNNER
 # ---------------------------------------------------------------------------
@@ -232,11 +341,24 @@ def run_pending_batches_if_triggered(
             also_print=True,
         )
         return 0, 0
+
+    if not force_flush:
+        rem_sec = _remaining_abort_backoff_seconds()
+        if rem_sec > 0:
+            log_event(
+                "BATCH_BACKOFF",
+                f"Recent LLM abort backoff active ({rem_sec:.0f}s remaining); skipping automated batch.",
+                also_print=True,
+            )
+            return 0, 0
+
     batch_cfg = config["batch_trigger"]
     llm_cfg = config["llm_providers"]
 
-    ready_prs = ledger.get_ready_prs()
-    should_run, reason = evaluate_batch_trigger(ready_prs, batch_cfg, force_flush=force_flush)
+    ready_prs = _prune_missing_ready_prs(ledger.get_ready_prs(), ledger)
+    should_run, reason, matched_slot = _evaluate_batch_trigger_detail(
+        ready_prs, batch_cfg, force_flush=force_flush
+    )
     if not should_run:
         log_event("BATCH_WAIT", reason, also_print=True)
         return 0, 0
@@ -255,6 +377,7 @@ def run_pending_batches_if_triggered(
 
     total_packaged = 0
     total_failed = 0
+    slot_recorded = False
 
     for idx, pr_slice in enumerate(slices):
         if idx > 0 and cooldown_sec > 0:
@@ -290,13 +413,19 @@ def run_pending_batches_if_triggered(
         )
 
         if not result.success:
+            delay_sec = _record_abort_backoff()
             log_event(
                 "BATCH_ABORT",
-                f"LLM batch failed ({result.error_message}); keeping PRs safely in workspace/unedited/",
+                f"LLM batch failed ({result.error_message}); keeping PRs in workspace/unedited/ (backoff {delay_sec:.0f}s)",
                 also_print=True,
             )
             total_failed += len(manifest_items)
             break
+
+        _clear_abort_backoff()
+        if matched_slot and not slot_recorded:
+            _record_daily_flush_slot(matched_slot)
+            slot_recorded = True
 
         pkg_ok, pkg_fail = package_batch_output(
             result.output_text,
@@ -317,7 +446,7 @@ def stage_next_slice_for_manual_agent(config: dict[str, Any], ledger: ArchiveLed
     Used by `.opencode/commands/edit-prs.md` when a human runs `/edit-prs`
     interactively inside OpenCode TUI (`0` API tokens on file extraction).
     """
-    ready_prs = ledger.get_ready_prs()
+    ready_prs = _prune_missing_ready_prs(ledger.get_ready_prs(), ledger)
     if not ready_prs:
         print("STATUS: NO_PENDING_FILES")
         print("No PR bundles waiting in workspace/unedited/.")

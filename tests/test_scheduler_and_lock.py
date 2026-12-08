@@ -159,6 +159,106 @@ class SchedulerAndLockTests(unittest.TestCase):
                 cron_input = mock_run.call_args_list[-1].kwargs["input"]
                 self.assertIn(">/dev/null 2>>", cron_input)
 
+    def test_daily_flush_not_consumed_when_keys_missing_and_missing_bundle_pruned(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with use_workspace_root(Path(tmp)) as paths:
+                ensure_workspace_Skeleton()
+                ledger = ArchiveLedger()
+                bundle_dir = paths.unedited_dir / "PR-20261209-001__test"
+                bundle_dir.mkdir(parents=True, exist_ok=True)
+                (bundle_dir / "primary_extracted.txt").write_text("Valid PR copy " * 10, encoding="utf-8")
+                ledger.register_ready_pr(
+                    ticket_id="PR-20261209-001",
+                    day_date="2026-12-09",
+                    seq_num=1,
+                    sender="editor@newsroom.org",
+                    subject="Test",
+                    primary_filename="test.docx",
+                    detected_language="en",
+                    word_count=20,
+                    file_sha256="a" * 64,
+                    norm_text_sha256="b" * 64,
+                    shingles=[],
+                    anchors={"entities": [], "numbers": [], "dates": []},
+                    unedited_dir=bundle_dir,
+                    saved_photos=[],
+                )
+
+                now = datetime.datetime.now()
+                slot_dt = now - datetime.timedelta(minutes=2) if (now.hour > 0 or now.minute >= 2) else now
+                slot_str = slot_dt.strftime("%H:%M")
+                cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+                cfg["batch_trigger"]["batch_trigger_count"] = 5
+                cfg["batch_trigger"]["max_wait_minutes"] = 45
+                cfg["batch_trigger"]["daily_flush_times"] = [slot_str]
+
+                # Missing API key must NOT consume daily flush slot
+                res_nokey = run_pending_batches_if_triggered(
+                    config=cfg,
+                    secrets=Secrets("", 993, "", "", True, "", ""),
+                    ledger=ledger,
+                )
+                self.assertEqual(res_nokey, (0, 0))
+                self.assertFalse(paths.flush_state_file.exists())
+
+                # Remove on-disk bundle -> pruned cleanly to NEEDS_CHECK instead of looping
+                (bundle_dir / "primary_extracted.txt").unlink()
+                res_missing = run_pending_batches_if_triggered(
+                    config=cfg,
+                    secrets=Secrets("", 993, "", "", True, "key", ""),
+                    ledger=ledger,
+                )
+                self.assertEqual(res_missing, (0, 0))
+                self.assertEqual(ledger.get_ready_prs(), [])
+
+    def test_abort_backoff_skips_automated_retries_until_force_flush(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with use_workspace_root(Path(tmp)) as paths:
+                ensure_workspace_Skeleton()
+                ledger = ArchiveLedger()
+                bundle_dir = paths.unedited_dir / "PR-20261209-001__test"
+                bundle_dir.mkdir(parents=True, exist_ok=True)
+                (bundle_dir / "primary_extracted.txt").write_text("Valid PR copy " * 10, encoding="utf-8")
+                ledger.register_ready_pr(
+                    ticket_id="PR-20261209-001",
+                    day_date="2026-12-09",
+                    seq_num=1,
+                    sender="editor@newsroom.org",
+                    subject="Test",
+                    primary_filename="test.docx",
+                    detected_language="en",
+                    word_count=20,
+                    file_sha256="a" * 64,
+                    norm_text_sha256="b" * 64,
+                    shingles=[],
+                    anchors={"entities": [], "numbers": [], "dates": []},
+                    unedited_dir=bundle_dir,
+                    saved_photos=[],
+                )
+                cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+                cfg["batch_trigger"]["batch_trigger_count"] = 1
+                secrets = Secrets("", 993, "", "", True, "gem", "")
+
+                with patch("pipeline.batch_scheduler.run_single_shot_batch") as mock_llm:
+                    mock_llm.return_value.success = False
+                    mock_llm.return_value.provider = "gemini"
+                    mock_llm.return_value.model = "gemini-2.5-flash"
+                    mock_llm.return_value.est_input_tokens = 10
+                    mock_llm.return_value.est_output_tokens = 0
+                    mock_llm.return_value.http_status = 429
+                    mock_llm.return_value.duration_ms = 50
+                    mock_llm.return_value.error_message = "HTTP 429"
+
+                    run_pending_batches_if_triggered(config=cfg, secrets=secrets, ledger=ledger)
+                    self.assertTrue(paths.abort_backoff_file.is_file())
+                    # Second automated run yields due to backoff without calling LLM again
+                    run_pending_batches_if_triggered(config=cfg, secrets=secrets, ledger=ledger)
+                    self.assertEqual(mock_llm.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
