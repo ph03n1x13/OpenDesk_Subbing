@@ -1,6 +1,7 @@
 /* OpenDesk Subbing — Minimalist Editorial Operate UI (Light Default + Dark) */
 
 :root {
+  color-scheme: light;
   --bg: #ffffff;
   --bg-subtle: #fafafa;
   --bg-hover: #f4f4f5;
@@ -16,15 +17,8 @@
   --primary-ink: #ffffff;
   --primary-hover: #27272a;
 
-  --caution-bg: #fef2f2;
-  --caution-border: #fecaca;
-  --caution-ink: #991b1b;
-  --caution-sub: #7f1d1d;
-
-  --warn-bg: #fffbeb;
-  --warn-border: #fde68a;
-  --warn-ink: #92400e;
-  --warn-sub: #78350f;
+  --caution-ink: #b91c1c;
+  --warn-ink: #b45309;
 
   --ok-dot: #15803d;
   --warn-dot: #d97706;
@@ -45,38 +39,32 @@
 }
 
 [data-theme="dark"] {
-  --bg: #0a0a0a;
-  --bg-subtle: #111111;
+  color-scheme: dark;
+  --bg: #09090b;
+  --bg-subtle: #111113;
   --bg-hover: #18181b;
-  --bg-active: #222226;
-  --border: #242428;
-  --border-strong: #3f3f46;
+  --bg-active: #202024;
+  --border: #232328;
+  --border-strong: #35353c;
 
-  --ink: #ededed;
+  --ink: #f4f4f5;
   --ink-secondary: #c4c4cc;
-  --ink-muted: #a1a1aa;
+  --ink-muted: #9898a2;
 
-  --primary-bg: #ededed;
-  --primary-ink: #0a0a0a;
+  --primary-bg: #f4f4f5;
+  --primary-ink: #09090b;
   --primary-hover: #d4d4d8;
 
-  --caution-bg: #261214;
-  --caution-border: #5c2126;
-  --caution-ink: #fca5a5;
-  --caution-sub: #fecaca;
-
-  --warn-bg: #241b0c;
-  --warn-border: #5a4218;
-  --warn-ink: #fcd34d;
-  --warn-sub: #fde68a;
+  --caution-ink: #f87171;
+  --warn-ink: #e5a93c;
 
   --ok-dot: #22c55e;
   --warn-dot: #f59e0b;
   --caution-dot: #ef4444;
   --idle-dot: #71717a;
 
-  --focus-ring: #ededed;
-  --selection-bg: #3f3f46;
+  --focus-ring: #f4f4f5;
+  --selection-bg: #35353c;
   --selection-ink: #ffffff;
 }
 
@@ -706,15 +694,17 @@ html, body {
   gap: 18px;
 }
 
-/* Banners (strict 1px border, tinted ink, zero thick left stripe) */
+/* Banners (crisp monochrome surface + 1px hairline + status dot) */
 .banner {
-  padding: 11px 14px;
+  padding: 14px 16px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--ink);
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  font-size: 13px;
+  gap: 10px;
+  font-size: 14px;
 }
 .banner-row {
   display: flex;
@@ -723,34 +713,33 @@ html, body {
   gap: 12px;
   flex-wrap: wrap;
 }
+.banner-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .banner-title {
   font-weight: 600;
-}
-.banner-caution {
-  background: var(--caution-bg);
-  border-color: var(--caution-border);
-  color: var(--caution-ink);
-}
-.banner-caution .banner-detail {
-  color: var(--caution-sub);
-}
-.banner-warn {
-  background: var(--warn-bg);
-  border-color: var(--warn-border);
-  color: var(--warn-ink);
-}
-.banner-warn .banner-detail {
-  color: var(--warn-sub);
-}
-.banner-neutral {
-  background: var(--bg-subtle);
-  border-color: var(--border);
   color: var(--ink);
+}
+.banner-detail {
+  color: var(--ink-secondary);
+  font-size: 13.5px;
+  line-height: 1.5;
 }
 .banner-actions {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   flex-shrink: 0;
+}
+
+.story-title-static {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.28;
+  color: var(--ink);
 }
 
 /* Borderless Editorial Inputs */
@@ -842,20 +831,30 @@ html, body {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 9px 12px;
-  border: 1px solid var(--warn-border);
-  background: var(--warn-bg);
-  color: var(--warn-ink);
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--ink);
   border-radius: var(--radius-md);
   font-size: 14px;
   line-height: 1.5;
   cursor: pointer;
+  transition: border-color 120ms ease;
+}
+.flag-item:hover {
+  border-color: var(--border-strong);
+}
+.flag-item .flag-dot {
+  margin-top: 7px;
 }
 .flag-item.is-checked {
-  background: var(--bg-subtle);
+  background: transparent;
   border-color: var(--border);
   color: var(--ink-muted);
   text-decoration: line-through;
+}
+.flag-item.is-checked .flag-dot {
+  opacity: 0.25;
 }
 .flag-item input[type="checkbox"] {
   margin-top: 3px;

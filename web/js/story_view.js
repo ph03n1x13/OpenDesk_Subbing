@@ -463,10 +463,15 @@ export function renderStoryWorkspace(container, story, callbacks) {
               el(
                 "div",
                 {},
-                el("div", {
-                  className: "banner-title",
-                  textContent: `Related same-event PR arrived (${rel.id})`,
-                }),
+                el(
+                  "div",
+                  { className: "banner-title-row" },
+                  el("span", { className: "dot dot-caution" }),
+                  el("div", {
+                    className: "banner-title",
+                    textContent: `Related same-event PR arrived (${rel.id})`,
+                  })
+                ),
                 el("div", {
                   className: "banner-detail",
                   textContent: `${rel.primary_filename || rel.subject} from ${rel.sender} — ${rel.quarantine_reason || "Review before publishing."}`,
@@ -513,7 +518,12 @@ export function renderStoryWorkspace(container, story, callbacks) {
         el(
           "div",
           { className: "banner banner-warn" },
-          el("div", { className: "banner-title", textContent: "Human check required" }),
+          el(
+            "div",
+            { className: "banner-title-row" },
+            el("span", { className: "dot dot-warn" }),
+            el("div", { className: "banner-title", textContent: "Human check required" })
+          ),
           el("div", {
             className: "banner-detail",
             textContent: story.quarantine_reason || "Document could not be extracted automatically.",
@@ -558,6 +568,23 @@ export function renderStoryWorkspace(container, story, callbacks) {
   }
 
   function buildEditorFields() {
+    if (story.status === "NEEDS_CHECK") {
+      const nodes = [
+        el("h2", { className: "story-title-static", textContent: story.subject || story.primary_filename || story.id }),
+      ];
+      if ((story.email_body_note || "").trim()) {
+        nodes.push(
+          el(
+            "div",
+            { className: "editorial-section" },
+            el("h3", { textContent: "Email Note from Sender" }),
+            el("pre", { className: "raw-text-pre", textContent: story.email_body_note })
+          )
+        );
+      }
+      return nodes;
+    }
+
     const headlineInput = el("textarea", {
       className: "ed-headline",
       rows: 1,
@@ -633,6 +660,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
           "label",
           { className: `flag-item${checked ? " is-checked" : ""}` },
           cb,
+          el("span", { className: "dot dot-warn flag-dot" }),
           el("span", { textContent: flagText })
         );
         cb.addEventListener("change", async () => {
