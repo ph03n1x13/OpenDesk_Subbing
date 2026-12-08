@@ -741,9 +741,13 @@ html, body {
 .story-row:hover {
   background: var(--bg-hover);
 }
+.story-row:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
 .story-row.is-selected {
   background: var(--bg-active);
-  box-shadow: inset 1px 0 0 var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .story-row.has-issue {
   background: var(--issue-bg);
@@ -754,8 +758,9 @@ html, body {
   background: var(--issue-bg-hover);
 }
 .story-row.has-issue.is-selected {
-  background: var(--issue-bg-active);
-  box-shadow: inset 4px 0 0 var(--issue-accent);
+  background: var(--bg-active);
+  border-bottom-color: var(--border-strong);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .row-top {
