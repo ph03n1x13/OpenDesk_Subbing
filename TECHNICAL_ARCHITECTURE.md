@@ -29,7 +29,7 @@ OpenDesk_Subbing/
 ├── pipeline/
 │   ├── __init__.py
 │   ├── utils.py                        # pathlib paths, ASCII stdout, UTF-8 rotating log, ProcessLock
-│   ├── config_loader.py                # .env secrets + fault-tolerant hot-reloading ConfigManager
+│   ├── config_loader.py                # .env secrets + fail-closed ConfigManager (daemon keeps last-known-good)
 │   ├── ledger.py                       # SQLite WAL archive_ledger.db + 4-gate dedup & photo rescue
 │   ├── converter_extractor.py          # LibreOffice .doc/.rtf/.odt->.docx, text/table extractor, EN picker
 │   ├── mail_intake.py                  # Read-only IMAP BODY.PEEK header gate, logo filter, bundle builder
@@ -45,11 +45,22 @@ OpenDesk_Subbing/
 │   └── pr-status.md                    # /pr-status live queue & Free-Tier quota check
 │
 ├── tests/
-│   └── test_pipeline.py                # Automated offline unit & end-to-end integration test suite
+│   ├── harness.py                      # Offline PipelineHarness, FakeIMAPMailbox, FakeLLMTransport & doc factories
+│   ├── test_e2e_cujs.py                # End-to-end newsroom CUJ tests via PipelineHarness
+│   ├── test_pipeline.py                # Integration tests (extractors, LibreOffice, packaging, CLI, lock)
+│   ├── test_config_loader.py           # .env parsing, strict config validation & hot-reload tests
+│   ├── test_converter_extractor.py     # TXT/PDF/DOCX/HTML extractors & Bijoy font detection tests
+│   ├── test_export_docx.py             # TO CHECK parsing, markdown stripping & subhead styling tests
+│   ├── test_ledger.py                  # Bottom-k shingle, event anchor & SQLite ledger tests
+│   ├── test_llm_client.py              # Provider auth headers, error classification & prompt budget tests
+│   ├── test_mail_intake.py             # Forwarded headers, RFC 2047 commas, CID & batched IMAP tests
+│   └── test_scheduler_and_lock.py      # Batch slicing, abort backoff, manual claim & OS lock tests
 │
 ├── state/                              # Gitignored runtime state
 │   ├── archive_ledger.db               # Permanent SQLite WAL database (~300 KB/year)
-│   ├── pipeline.lock                   # Cross-process PID lockfile with stale-PID recovery
+│   ├── pipeline.lock                   # Cross-process PID + OS advisory lockfile (`flock`/`msvcrt`)
+│   ├── manual_edit.claim               # Ephemeral 30m claim pausing automated batches during `/edit-prs`
+│   ├── llm_backoff.json                # Exponential retry backoff after HTTP abort failures
 │   └── .staging/                       # Ephemeral batch_in.txt, batch_manifest.json, batch_out.txt
 │
 ├── logs/                               # Gitignored UTF-8 rotating audit logs (5 MB x 5)
@@ -93,9 +104,9 @@ OpenDesk_Subbing/
 
 ### 3.2 Lifecycle Flow
 ```text
-IMAP Header Peek (BODY.PEEK[HEADER])
+IMAP Batched Header Peek (UID BODY.PEEK[HEADER], 50 UIDs/call)
   ├── Seen UID / Message-ID? ──────────────────────► Skip (<5 ms, 0 bytes downloaded)
-  ├── Sender not in allowed_senders? ──────────────► Ignore (0 bytes downloaded)
+  ├── Sender not in allowed_senders? ──────────────► Cache NON_WHITELIST (re-evaluated if sender added)
   └── Blacklisted sender / domain / subject? ──────► Record BLOCKED in seen_emails
 
 Full MIME Fetch (BODY.PEEK[]) -> .staging_mail/<uid>/
@@ -128,8 +139,8 @@ Batch Scheduler (count >= 5 OR oldest wait >= 45m OR daily_flush_times OR --flus
 ### 4.1 Gate 4A — 4-Word Shingle Containment (`A.docx` vs `C.pdf`)
 1. Normalise Bengali digits (`০-৯` $\rightarrow$ `0-9`), strip URLs/emails/`Page X of Y`, lowercase ASCII, strip punctuation, and split into word tokens $w_1 \dots w_n$.
 2. Hash sliding 4-word windows via 64-bit `blake2b(digest_size=8)` and retain the bottom-500 sorted hashes (deterministic MinHash sketch).
-3. Compute containment overlap against active PRs from the last 30 days:
-   $$\text{Containment}(S_{\text{new}}, S_P) = \frac{|S_{\text{new}} \cap S_P|}{\min(|S_{\text{new}}|, |S_P|)}$$
+3. Compute unbiased bottom-$k$ containment overlap over both sketches' common hash-space prefix $[0, \min(\text{bound}_A, \text{bound}_B)]$ against active PRs within `shingle_lookback_days`:
+   $$\text{Containment}(S_{\text{new}}, S_P) = \frac{|S_{\text{new},\text{sub}} \cap S_{P,\text{sub}}|}{\min(|S_{\text{new},\text{sub}}|, |S_{P,\text{sub}}|)}$$
 4. When $\ge 0.85$: `C.pdf` is skipped as a cross-format duplicate (`0` tokens), and `rescue_photos_into_existing_pr()` copies any photo with an unseen `image_sha256` directly into `P`'s `unedited/` or `ready_for_cms/` folder.
 
 ### 4.2 Gate 4B — Hard-Anchor Event Detection (`A.docx` vs `B.docx`)
@@ -138,12 +149,14 @@ Batch Scheduler (count >= 5 OR oldest wait >= 45m OR daily_flush_times OR --flus
    - `entities`: Title-Case proper-noun spans, organisational acronyms (`MoU`, `BMU`, `PKSF`), and Bengali institutional spans preceding markers (`ব্যাংক`, `লিমিটেড`, `মন্ত্রণালয়`, `বিশ্ববিদ্যালয়`, etc.).
    - `numbers`: Multi-digit figures excluding bare current calendar years.
    - `dates`: Canonical `DD-MM` pairs across `26 November`, `November 26`, `26.11.2026`, and `২৬ নভেম্বর`.
-3. Require $|E_{\text{new}} \cap E_P| \ge 2$ and compute:
-   $$\text{AnchorScore}(A_{\text{new}}, A_P) = 0.65 \cdot \frac{|E_{\text{new}} \cap E_P|}{\min(|E_{\text{new}}|, |E_P|)} + 0.35 \cdot \frac{|N_{\text{new}} \cap N_P|}{\max(\min(|N_{\text{new}}|, |N_P|), 1)}$$
+3. Require $|E_{\text{new}} \cap E_P| \ge 2$ and let $N = \text{numbers} \cup \text{dates}$. When both PRs have at least one number or date ($N_{\text{new}} \neq \emptyset$ and $N_P \neq \emptyset$):
+   $$\text{AnchorScore}(A_{\text{new}}, A_P) = 0.65 \cdot \frac{|E_{\text{new}} \cap E_P|}{\min(|E_{\text{new}}|, |E_P|)} + 0.35 \cdot \frac{|N_{\text{new}} \cap N_P|}{\min(|N_{\text{new}}|, |N_P|)}$$
+   When either PR contains zero numbers and zero dates, rely strictly on stronger entity overlap:
+   $$\text{AnchorScore}(A_{\text{new}}, A_P) = 0.85 \cdot \frac{|E_{\text{new}} \cap E_P|}{\min(|E_{\text{new}}|, |E_P|)}$$
 4. When $\text{AnchorScore} \ge 0.55$ (and Shingle Containment $< 0.85$):
    - Parks `B` + its photos in `workspace/needs_check/YYYY-MM-DD/RELATED_TO_<NNN>_<B_Slug>/` with `00_WHY_FLAGGED.txt`.
    - Appends metadata to `A`'s `caution_notes_json`.
-   - If `A` is already packaged in `ready_for_cms/`, `apply_retroactive_caution_to_packaged_pr()` reads `A/source/edited_raw.txt` and regenerates `A`'s `.docx` with the crimson `CAUTION` callout box above the Headline in `< 50 ms` (`0` tokens), plus writes `00_CAUTION_RELATED_PR_IN_NEEDS_CHECK.txt` at `A`'s folder root.
+   - If `A` is already packaged in `ready_for_cms/`, `apply_retroactive_caution_to_packaged_pr()` opens `A`'s `.docx` and upserts the crimson `CAUTION` callout box in place at index `0` (`< 50 ms`, `0` tokens) so existing human edits are preserved, and writes `00_CAUTION_RELATED_PR_IN_NEEDS_CHECK.txt` at `A`'s folder root (even if Word has the `.docx` locked). Meanwhile, `<Headline>_clean.txt` remains untouched.
 
 ### 4.3 Dual-Script OpenXML Rendering (`pipeline/export_docx.py`)
 - Splits every paragraph run on `BANGLA_SPAN_RE` (`[\u0980-\u09FF\u0964\u0965\u200c\u200d]+`), assigning `Times New Roman` across `w:ascii`/`w:hAnsi`/`w:cs` for English text and `Nirmala UI` for Bengali `[বাংলা]` verification spans so Word renders crisp Bengali glyphs on both Windows and Linux LibreOffice.

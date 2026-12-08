@@ -258,6 +258,27 @@ class SchedulerAndLockTests(unittest.TestCase):
                     run_pending_batches_if_triggered(config=cfg, secrets=secrets, ledger=ledger)
                     self.assertEqual(mock_llm.call_count, 1)
 
+    def test_ensure_venv_for_runtime_prefers_venv_when_present(self) -> None:
+        import run_pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            venv_dir = Path(tmp) / ".venv"
+            vpy = venv_dir / "bin" / "python"
+            vpy.parent.mkdir(parents=True, exist_ok=True)
+            vpy.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with (
+                patch.object(run_pipeline, "VENV_DIR", venv_dir),
+                patch.object(run_pipeline, "_venv_python_path", return_value=vpy),
+                patch.object(run_pipeline, "_has_required_packages", return_value=True),
+                patch.object(run_pipeline.sys, "prefix", "/usr"),
+                patch.object(run_pipeline.subprocess, "run", return_value=type("_R", (), {"returncode": 0})()) as mock_run,
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    run_pipeline.ensure_venv_for_runtime()
+                self.assertEqual(ctx.exception.code, 0)
+                mock_run.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -56,16 +56,16 @@ def _has_required_packages() -> bool:
 
 def ensure_venv_for_runtime() -> None:
     """
-    If `python-docx` or `pymupdf` is missing from the system Python interpreter,
-    automatically re-execute inside `.venv` if `.venv` exists.
+    Re-execute inside `.venv` automatically whenever `.venv` exists and is not active;
+    otherwise require the packages to be importable in the active interpreter.
     """
-    if _has_required_packages():
-        return
-
     vpy = _venv_python_path()
     if vpy.exists() and Path(sys.prefix).resolve() != VENV_DIR.resolve():
         res = subprocess.run([str(vpy), *sys.argv], check=False)
         sys.exit(res.returncode)
+
+    if _has_required_packages():
+        return
 
     print(
         "DEPENDENCY_MISSING: `python-docx` or `pymupdf` is not installed yet.\n"

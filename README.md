@@ -5,7 +5,7 @@
 `OpenDesk_Subbing` automates the repetitive intake side of a digital newsroom without sacrificing human editorial control:
 1. **Collects** press releases (`.docx`, `.doc`, `.pdf`, `.txt`, `.rtf`, `.odt`, or plain email bodies) and press photos (`.jpg`, `.jpeg`, `.png`, `.webp`) from whitelisted email addresses over read-only IMAP (`BODY.PEEK`—never touches unread flags in your inbox).
 2. **Isolates & Cleans** each PR with its exact unedited photos (automatically dropping tiny email signature logos and picking the **English version first** when an email attaches English + Bangla + PDF duplicates).
-3. **Deduplicates at `0` LLM Tokens** across 4 gates—catching exact re-forwards, cross-format duplicates (`A.docx` vs `C.pdf`, automatically rescuing any new attached photos!), and rewritten same-event PRs (`A.docx` vs `B.docx`, parking `B` in `needs_check/` and adding a crimson **`CAUTION` banner above the headline** in `A`'s `.docx`).
+3. **Deduplicates at `0` LLM Tokens** across 4 gates—catching exact re-forwards, cross-format duplicates (`A.docx` vs `C.pdf`, automatically rescuing any new attached photos!), and rewritten same-event PRs (`A.docx` vs `B.docx`, parking `B` in `needs_check/` and adding a crimson **`CAUTION` banner above the headline** in `A`'s `.docx` while preserving any edits made below it and leaving `_clean.txt` untouched).
 4. **Batches Smartly (`X = 5` PRs or `45m` Timeout)** into **1 stateless Free-Tier API request** (Google Gemini Free Tier + OpenRouter Free Tier failover)—cutting token usage by **~86%** and stretching daily Free-Tier request caps **5x further**.
 5. **Delivers Human-Ready Story Folders** (`workspace/ready_for_cms/YYYY-MM-DD/001_<Headline>/`) containing a formatted newsroom `.docx`, a pure story-only `_clean.txt` for 1-click CMS paste, and the unedited press photos ready for your photo desk.
 
@@ -118,7 +118,7 @@ workspace/
 - **`intake_and_conversion.prioritise_english`**: When `true`, picks English `.docx`/`.pdf` over Bengali versions in multi-file emails.
 - **`batch_trigger.batch_trigger_count`**: Number of unique PRs (`X`, default `5`) required in `workspace/unedited/` before calling the AI.
 - **`batch_trigger.max_wait_minutes`**: Maximum wait (`45` minutes default) before flushing fewer than `X` PRs so late-evening stories never wait overnight.
-- **`llm_providers.model_chain`**: Ordered Free-Tier model failover list (`gemini-2.5-flash` $\rightarrow$ `gemini-2.5-flash-lite` $\rightarrow$ OpenRouter free model).
+- **`llm_providers.model_chain`**: Ordered Free-Tier model failover list (`gemini-2.5-flash` $\rightarrow$ `gemini-2.5-flash-lite` $\rightarrow$ `openrouter/free`).
 - **`style_guide.md`**: Plain Markdown newsroom stylebook—edit rules anytime to adjust house style.
 
 ---

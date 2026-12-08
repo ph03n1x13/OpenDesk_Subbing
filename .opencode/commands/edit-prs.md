@@ -7,7 +7,10 @@ Run an interactive human-in-the-loop editing pass over queued PR bundles in `wor
 
 1. **Stage next batch locally (`0` LLM tokens on file parsing):**
    - Run `python3 run_pipeline.py --stage-manual` (Linux/macOS) or `python run_pipeline.py --stage-manual` (Windows).
+   - This acquires `state/pipeline.lock` and writes a 30-minute manual staging claim (`state/manual_edit.claim`) so background cron or `--daemon` cycles skip automated batching until `--commit-manual` finishes.
    - If output says `STATUS: NO_PENDING_FILES`, report that `workspace/unedited/` is empty and stop.
+   - If output says `STATUS: NO_VALID_FILES_IN_BATCH`, warn that all queued bundles were missing `primary_extracted.txt` and were moved to `NEEDS_CHECK`, and stop.
+   - If output says `STATUS: LOCK_BUSY`, wait a few seconds for the active cron/`--daemon` cycle to release `state/pipeline.lock` and retry once.
 2. **Load styleguide & staged batch in parallel:**
    - Call `read` on `style_guide.md` and `state/.staging/batch_in.txt` in parallel.
 3. **Interactive Editorial Triage (Hidden Hard-News Radar):**

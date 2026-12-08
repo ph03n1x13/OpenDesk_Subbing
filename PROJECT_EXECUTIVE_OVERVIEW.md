@@ -55,7 +55,7 @@ Before a single character ever touches a Free-Tier API, Python executes six loca
 1. **English-First Attachment Selection (Saves 66%–75% on Multi-File Agency Mails):**
    PR agencies frequently attach an English `.docx`, a Bangla Unicode `.docx`, a `.pdf`, and a Bijoy `.doc` of the **exact same press release** in one email. Python inspects all attachments locally, selects **only the single best English text version** (falling back to UTF-8 Bengali only when no English version exists), and archives the redundant siblings directly into `source/`.
 2. **Binary & Visual Stripping (`python-docx` + `pymupdf`):**
-   Never sends raw PDFs or `.docx` binaries to multimodal LLM endpoints. Extracts only clean text and pipe-delimited table rows (`Col 1 | Col 2`), stripping company logos, embedded bitmaps, watermarks, and scanned signatures (`0` vision tokens).
+   Never sends raw PDFs or `.docx` binaries to multimodal LLM endpoints. Extracts only clean text and pipe-delimited `.docx`/HTML table rows (`Col 1 | Col 2`) plus reading-order `.pdf` text blocks, stripping company logos, embedded bitmaps, watermarks, and scanned signatures (`0` vision tokens).
 3. **Forwarded Chain, Disclaimer & Repeated Footer Trimmer:**
    Automatically strips `---------- Forwarded message ---------` metadata blocks, boilerplate email confidentiality disclaimers, and corporate letterhead headers/footers repeated across pages 2..N of multi-page PDFs.
 4. **Pre-LLM Quarantine of Unusable Files (`0` Wasted Error Tokens):**
@@ -96,7 +96,7 @@ Real newsroom inboxes face complex repetition patterns when multiple reporters/e
      - `A.docx` proceeds as the primary story (`001_Prime_Bank_signs_MoU_with_Toyo_Auto/`).
      - `B.docx` (along with its photos and email context) is **never auto-merged or discarded**—it is routed straight to `workspace/needs_check/YYYY-MM-DD/RELATED_TO_001_<B_Slug>/` (`0` LLM tokens spent on `B`).
      - **Pre-Heading Caution Banner in `A`'s `.docx`:** Right **above the Headline** at the top of Page 1 in `A`'s `<Headline>.docx`, Python injects a crimson callout box alerting the sub-editor where `B.docx` is parked so they can check it for extra quotes/angles before CMS upload.
-     - **Works Retroactively Too:** If `A` was *already* edited hours earlier and is sitting in `ready_for_cms/`, Python rebuilds `A`'s `.docx` from `source/edited_raw.txt` in `< 50 ms` (`0` tokens) to prepend the `CAUTION` box and drops `00_CAUTION_RELATED_PR_IN_NEEDS_CHECK.txt` at `A`'s folder root! Meanwhile, `<Headline>_clean.txt` stays pure story copy.
+     - **Works Retroactively Too:** If `A` was *already* edited hours earlier and is sitting in `ready_for_cms/`, `apply_retroactive_caution_to_packaged_pr()` upserts the crimson `CAUTION` banner in place at the top of Page 1 in `A`'s `.docx` (`< 50 ms`, `0` tokens) so human edits made to `A`'s headline or body are preserved, and drops `00_CAUTION_RELATED_PR_IN_NEEDS_CHECK.txt` at `A`'s folder root (even if Word currently has the `.docx` locked). Meanwhile, `<Headline>_clean.txt` stays pure story copy.
 
 ---
 
