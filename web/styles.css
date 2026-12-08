@@ -20,12 +20,18 @@
   --accent: #111111;
 
   --caution-ink: #b91c1c;
-  --warn-ink: #111111;
+  --warn-ink: #b91c1c;
 
   --ok-dot: #15803d;
-  --warn-dot: #111111;
-  --caution-dot: #c92a2a;
+  --warn-dot: #dc2626;
+  --caution-dot: #b91c1c;
   --idle-dot: #737373;
+
+  --issue-bg: #fef7f7;
+  --issue-bg-hover: #fdeded;
+  --issue-bg-active: #fbe2e2;
+  --issue-border: #efcaca;
+  --issue-accent: #dc2626;
 
   --focus-ring: #111111;
   --selection-bg: #e5e5e5;
@@ -90,12 +96,18 @@
   --accent: #26211a;
 
   --caution-ink: #a61e1e;
-  --warn-ink: #1e1b16;
+  --warn-ink: #a61e1e;
 
   --ok-dot: #166534;
-  --warn-dot: #1e1b16;
-  --caution-dot: #b91c1c;
+  --warn-dot: #b91c1c;
+  --caution-dot: #991b1b;
   --idle-dot: #7b7263;
+
+  --issue-bg: #faf0ec;
+  --issue-bg-hover: #f5e5df;
+  --issue-bg-active: #eed8d0;
+  --issue-border: #e3c2b9;
+  --issue-accent: #b91c1c;
 
   --focus-ring: #26211a;
   --selection-bg: #e5dcc9;
@@ -123,12 +135,18 @@
   --accent: #1d4ed8;
 
   --caution-ink: #b91c1c;
-  --warn-ink: #101620;
+  --warn-ink: #b91c1c;
 
   --ok-dot: #15803d;
-  --warn-dot: #101620;
-  --caution-dot: #dc2626;
+  --warn-dot: #dc2626;
+  --caution-dot: #b91c1c;
   --idle-dot: #68778a;
+
+  --issue-bg: #fef6f7;
+  --issue-bg-hover: #fceced;
+  --issue-bg-active: #f9e0e2;
+  --issue-border: #ecc8cc;
+  --issue-accent: #dc2626;
 
   --focus-ring: #1d4ed8;
   --selection-bg: #dbeafe;
@@ -156,12 +174,18 @@
   --accent: #ededef;
 
   --caution-ink: #f87171;
-  --warn-ink: #ededef;
+  --warn-ink: #f87171;
 
   --ok-dot: #22c55e;
-  --warn-dot: #ededef;
+  --warn-dot: #ef4444;
   --caution-dot: #ef4444;
   --idle-dot: #7c7c88;
+
+  --issue-bg: rgba(239, 68, 68, 0.08);
+  --issue-bg-hover: rgba(239, 68, 68, 0.13);
+  --issue-bg-active: rgba(239, 68, 68, 0.18);
+  --issue-border: rgba(248, 113, 113, 0.28);
+  --issue-accent: #f87171;
 
   --focus-ring: #ededef;
   --selection-bg: #32323c;
@@ -189,12 +213,18 @@
   --accent: #60a5fa;
 
   --caution-ink: #f87171;
-  --warn-ink: #e6edf3;
+  --warn-ink: #f87171;
 
   --ok-dot: #34d399;
-  --warn-dot: #e6edf3;
-  --caution-dot: #f87171;
+  --warn-dot: #f87171;
+  --caution-dot: #ef4444;
   --idle-dot: #7d8d9e;
+
+  --issue-bg: rgba(248, 113, 113, 0.08);
+  --issue-bg-hover: rgba(248, 113, 113, 0.13);
+  --issue-bg-active: rgba(248, 113, 113, 0.18);
+  --issue-border: rgba(248, 113, 113, 0.28);
+  --issue-accent: #f87171;
 
   --focus-ring: #60a5fa;
   --selection-bg: #263b52;
@@ -222,12 +252,18 @@
   --accent: #000000;
 
   --caution-ink: #991b1b;
-  --warn-ink: #000000;
+  --warn-ink: #991b1b;
 
   --ok-dot: #14532d;
-  --warn-dot: #000000;
-  --caution-dot: #b91c1c;
+  --warn-dot: #b91c1c;
+  --caution-dot: #991b1b;
   --idle-dot: #525252;
+
+  --issue-bg: #fff1f2;
+  --issue-bg-hover: #ffe4e6;
+  --issue-bg-active: #fecdd3;
+  --issue-border: #b91c1c;
+  --issue-accent: #991b1b;
 
   --focus-ring: #000000;
   --selection-bg: #d4d4d4;
@@ -587,10 +623,7 @@ html, body {
   flex-shrink: 0;
 }
 .dot-ok { background: var(--ok-dot); }
-.dot-warn {
-  background: transparent;
-  box-shadow: inset 0 0 0 1.75px var(--warn-dot);
-}
+.dot-warn { background: var(--warn-dot); }
 .dot-caution { background: var(--caution-dot); }
 .dot-idle { background: var(--idle-dot); }
 .dot-busy {
@@ -673,6 +706,11 @@ html, body {
 .tab-btn.is-active .tab-count {
   color: var(--ink-secondary);
 }
+.tab-count.has-issues,
+.tab-btn.is-active .tab-count.has-issues {
+  color: var(--warn-ink);
+  font-weight: 600;
+}
 
 .rail-search-row {
   display: flex;
@@ -706,6 +744,17 @@ html, body {
 .story-row.is-selected {
   background: var(--bg-active);
   box-shadow: inset 1px 0 0 var(--accent);
+}
+.story-row.has-issue {
+  background: var(--issue-bg);
+  box-shadow: inset 2px 0 0 var(--issue-accent);
+}
+.story-row.has-issue:hover {
+  background: var(--issue-bg-hover);
+}
+.story-row.has-issue.is-selected {
+  background: var(--issue-bg-active);
+  box-shadow: inset 3px 0 0 var(--issue-accent);
 }
 
 .row-top {
@@ -957,6 +1006,15 @@ html, body {
   gap: 10px;
   font-size: var(--ui-size);
 }
+.banner-issue,
+.banner-caution {
+  background: var(--issue-bg);
+  border-color: var(--issue-border);
+}
+.banner-issue .banner-title,
+.banner-caution .banner-title {
+  color: var(--warn-ink);
+}
 .banner-row {
   display: flex;
   align-items: flex-start;
@@ -1107,8 +1165,8 @@ html, body {
   align-items: flex-start;
   gap: 10px;
   padding: 10px 12px;
-  border: 1px solid var(--border);
-  background: var(--bg-subtle);
+  border: 1px solid var(--issue-border);
+  background: var(--issue-bg);
   color: var(--ink);
   border-radius: var(--radius-md);
   font-size: var(--ui-size);
@@ -1116,10 +1174,11 @@ html, body {
   letter-spacing: calc(var(--copy-tracking) + var(--theme-tracking-offset));
   text-wrap: pretty;
   cursor: pointer;
-  transition: border-color 120ms ease;
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
 .flag-item:hover {
-  border-color: var(--border-strong);
+  background: var(--issue-bg-hover);
+  border-color: var(--issue-accent);
 }
 .flag-item .flag-dot {
   margin-top: 7px;
@@ -1129,6 +1188,10 @@ html, body {
   border-color: var(--border);
   color: var(--ink-muted);
   text-decoration: line-through;
+}
+.flag-item.is-checked:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
 }
 .flag-item.is-checked .flag-dot {
   opacity: 0.25;

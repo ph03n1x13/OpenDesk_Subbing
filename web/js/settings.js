@@ -83,7 +83,7 @@ export async function renderSettingsView(
       inner.append(
         el(
           "div",
-          { className: "banner" },
+          { className: "banner banner-issue" },
           el(
             "div",
             { className: "banner-title-row" },

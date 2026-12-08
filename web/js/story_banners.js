@@ -49,7 +49,7 @@ export function buildStoryBanners({
     nodes.push(
       el(
         "div",
-        { className: "banner" },
+        { className: "banner banner-caution" },
         el(
           "div",
           { className: "banner-row" },
@@ -173,7 +173,7 @@ export function buildStoryBanners({
     nodes.push(
       el(
         "div",
-        { className: "banner" },
+        { className: "banner banner-issue" },
         el(
           "div",
           { className: "banner-title-row" },

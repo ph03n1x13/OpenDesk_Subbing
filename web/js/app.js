@@ -188,7 +188,12 @@ function renderStatusBar(st) {
   };
   document.querySelectorAll(".tab-count").forEach((el) => {
     const key = el.dataset.count;
-    if (key in countMap) el.textContent = String(countMap[key]);
+    if (key in countMap) {
+      el.textContent = String(countMap[key]);
+      if (key === "needs_check") {
+        el.classList.toggle("has-issues", countMap[key] > 0);
+      }
+    }
   });
 }
 
@@ -232,7 +237,13 @@ function renderStoryList({ scrollSelected = false } = {}) {
     const row = document.createElement("button");
     row.type = "button";
     const isSel = item.id === state.selectedId;
-    row.className = `story-row${isSel ? " is-selected" : ""}`;
+    const hasIssue =
+      item.status !== "PUBLISHED" &&
+      (item.status === "NEEDS_CHECK" ||
+        item.status === "RELATED" ||
+        item.related_count > 0 ||
+        item.unchecked_flag_count > 0);
+    row.className = `story-row${hasIssue ? " has-issue" : ""}${isSel ? " is-selected" : ""}`;
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", String(isSel));
     if (isSel) selectedRowEl = row;
