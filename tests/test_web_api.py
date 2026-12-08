@@ -277,14 +277,15 @@ class WebApiTests(unittest.TestCase):
     def test_favicon_svg_and_index_brand_mark(self) -> None:
         with DeskHarness() as h:
             client = h.make_client(lan_mode=False)
-            fav = client.get("/favicon.svg")
-            self.assertEqual(fav.status_code, 200)
-            self.assertIn("image/svg+xml", fav.headers["content-type"])
-            self.assertIn("<svg", fav.text)
+            for path in ("/favicon.svg", "/favicon.ico"):
+                fav = client.get(path)
+                self.assertEqual(fav.status_code, 200)
+                self.assertIn("image/svg+xml", fav.headers["content-type"])
+                self.assertIn("<svg", fav.text)
 
             idx = client.get("/")
             self.assertEqual(idx.status_code, 200)
-            self.assertIn('href="/favicon.svg"', idx.text)
+            self.assertIn('rel="icon" type="image/svg+xml" href="data:image/svg+xml,', idx.text)
             self.assertIn('class="brand-mark"', idx.text)
 
 

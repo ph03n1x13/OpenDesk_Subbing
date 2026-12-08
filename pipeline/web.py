@@ -114,6 +114,7 @@ def create_app(
         return FileResponse(str(WEB_DIR / "styles.css"), media_type="text/css")
 
     @app.get("/favicon.svg")
+    @app.get("/favicon.ico")
     def serve_favicon() -> FileResponse:
         return FileResponse(
             str(WEB_DIR / "favicon.svg"),
