@@ -25,6 +25,7 @@ import json
 import re
 import shutil
 import sqlite3
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -49,14 +50,31 @@ ENTITY_STOPWORDS = {
     "Media", "Date", "Subject", "From", "Sent", "Monday", "Tuesday",
     "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "January",
     "February", "March", "April", "May", "June", "July", "August",
-    "September", "October", "November", "December", "Bangladesh", "Dhaka",
+    "September", "October", "November", "December",
     "Today", "Yesterday", "Dear", "Sir", "Madam", "For", "Immediate",
+    "However", "Meanwhile", "Speaking", "According", "Officials",
+    "Addressing", "During", "After", "Under", "Also",
+}
+
+# Location words dropped only when standalone (so "Bangladesh Bank" != "Dhaka Bank")
+STANDALONE_ENTITY_STOPWORDS = {"Bangladesh", "Dhaka"}
+
+# Leading Bengali function words stripped from captured institutional spans
+BANGLA_LEADING_STOPWORDS = {
+    unicodedata.normalize("NFC", w)
+    for w in {
+        "এবং", "ও", "তারিখে", "থেকে", "জন্য", "এর",
+        "অনুষ্ঠানে", "প্রধান", "বিশেষ", "মধ্যে", "একটি", "এই", "গত", "আজ",
+    }
 }
 
 # Bengali institutional / designation markers used to capture key Bengali proper nouns
 BANGLA_ENTITY_SUFFIX_RE = re.compile(
-    r"((?:[\u0980-\u09FF]{2,}\s+){1,3}"
-    r"(?:ব্যাংক|লিমিটেড|মন্ত্রণালয়|বিভাগ|কমিশন|কর্পোরেশন|বিশ্ববিদ্যালয়|ফাউন্ডেশন|অ্যাসোসিয়েশন|গ্রুপ|কোম্পানি))"
+    unicodedata.normalize(
+        "NFC",
+        r"((?:[\u0980-\u09FF]{2,}\s+){1,3}"
+        r"(?:ব্যাংক|লিমিটেড|মন্ত্রণালয়|বিভাগ|কমিশন|কর্পোরেশন|বিশ্ববিদ্যালয়|ফাউন্ডেশন|অ্যাসোসিয়েশন|গ্রুপ|কোম্পানি))",
+    )
 )
 
 # Multi-word Title-Case English Proper Nouns (e.g. `Prime Bank`, `Toyo Auto`, `Md Shafiqul Islam`)
@@ -69,7 +87,7 @@ ACRONYM_RE = re.compile(r"\b([A-Z]{3,8}|MoU|SME|CSR|CEO|AGM|IPO)\b")
 NUMBER_TOKEN_RE = re.compile(r"\b\d+(?:,\d+)*(?:\.\d+)?\b")
 
 # Month names (English & Bengali) mapped to month numbers `01..12` for canonical date anchors
-MONTH_MAP = {
+_RAW_MONTH_MAP = {
     "jan": "01", "january": "01", "জানুয়ারি": "01", "জানুয়ারি": "01",
     "feb": "02", "february": "02", "ফেব্রুয়ারি": "02", "ফেব্রুয়ারি": "02",
     "mar": "03", "march": "03", "মার্চ": "03",
@@ -83,6 +101,7 @@ MONTH_MAP = {
     "nov": "11", "november": "11", "নভেম্বর": "11",
     "dec": "12", "december": "12", "ডিসেম্বর": "12",
 }
+MONTH_MAP = {unicodedata.normalize("NFC", k): v for k, v in _RAW_MONTH_MAP.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -160,61 +179,90 @@ def extract_event_anchors(text: str) -> dict[str, list[str]]:
     used by Gate 4B to detect when two differently written PRs (`A.docx` vs `B.docx`)
     describe the exact same real-world event.
     """
-    digit_norm = text.translate(BANGLA_DIGIT_MAP)
+    digit_norm = unicodedata.normalize("NFC", text).translate(BANGLA_DIGIT_MAP)
 
     # 1. Entities (Multi-word English Proper Nouns + Acronyms + Bengali Org Spans)
-    entities: set[str] = set()
+    latin_entities: set[str] = set()
+    bn_entities: set[str] = set()
     for match in ENGLISH_PROPER_SPAN_RE.finditer(digit_norm):
         raw_span = match.group(1).strip(" .,'")
         parts = [p for p in raw_span.split() if p not in ENTITY_STOPWORDS]
-        if not parts:
+        if not parts or (len(parts) == 1 and parts[0] in STANDALONE_ENTITY_STOPWORDS):
             continue
         norm_ent = " ".join(parts).lower()
         if len(norm_ent) >= 4:
-            entities.add(norm_ent)
+            latin_entities.add(norm_ent)
 
     for match in ACRONYM_RE.finditer(digit_norm):
         acr = match.group(1)
         if acr not in {"THE", "AND", "FOR", "PDF", "DOC"}:
-            entities.add(acr.lower())
+            latin_entities.add(acr.lower())
 
     for match in BANGLA_ENTITY_SUFFIX_RE.finditer(digit_norm):
-        bn_ent = " ".join(match.group(1).split())
-        if len(bn_ent) >= 5:
-            entities.add(bn_ent)
-
-    # 2. Significant Numbers (amounts, percentages, counts; ignore bare 1-digit & current years)
-    numbers: set[str] = set()
-    for match in NUMBER_TOKEN_RE.finditer(digit_norm):
-        num = match.group(0).replace(",", "")
-        if num in {"2025", "2026", "2027"}:
+        tokens = match.group(1).split()
+        while len(tokens) > 1 and tokens[0] in BANGLA_LEADING_STOPWORDS:
+            tokens.pop(0)
+        if len(tokens) < 2:
             continue
-        if len(num.replace(".", "")) >= 2:
-            numbers.add(num)
+        bn_ent = " ".join(tokens)
+        if len(bn_ent) >= 5:
+            bn_entities.add(bn_ent)
 
-    # 3. Canonical Day-Month Date Pairs (e.g. `26 November`, `26.11.2026`, `২৬ নভেম্বর` -> `26-11`)
+    latin_sorted = sorted(latin_entities)
+    bn_sorted = sorted(bn_entities)
+    if len(latin_sorted) <= 30:
+        capped_entities = latin_sorted + bn_sorted[: 60 - len(latin_sorted)]
+    elif len(bn_sorted) <= 30:
+        capped_entities = latin_sorted[: 60 - len(bn_sorted)] + bn_sorted
+    else:
+        capped_entities = latin_sorted[:30] + bn_sorted[:30]
+
+    # 2. Canonical Day-Month Date Pairs (extracted first so date tokens don't double as numbers)
     dates: set[str] = set()
+    date_spans: list[tuple[int, int]] = []
     lower_norm = digit_norm.lower()
-    # Pattern A: `26 November` or `26 নভেম্বর`
-    for m in re.finditer(r"\b(\d{1,2})\s*(?:st|nd|rd|th)?\s+([a-z\u0980-\u09FF]{3,12})\b", lower_norm):
+    # Pattern A: `26 November` or `২৬ জানুয়ারি` or `৫ মে`
+    for m in re.finditer(
+        r"(?<![\w\u0980-\u09FF])(\d{1,2})\s*(?:st|nd|rd|th)?\s+([a-z\u0980-\u09FF]{2,15})(?![\w\u0980-\u09FF])",
+        lower_norm,
+    ):
         day = int(m.group(1))
         mon_word = m.group(2)
         if 1 <= day <= 31 and mon_word in MONTH_MAP:
             dates.add(f"{day:02d}-{MONTH_MAP[mon_word]}")
+            date_spans.append(m.span())
     # Pattern B: `November 26`
-    for m in re.finditer(r"\b([a-z]{3,10})\s+(\d{1,2})\b", lower_norm):
+    for m in re.finditer(r"\b([a-z]{3,10})\s+(\d{1,2})(?:st|nd|rd|th)?\b", lower_norm):
         mon_word = m.group(1)
         day = int(m.group(2))
         if 1 <= day <= 31 and mon_word in MONTH_MAP:
             dates.add(f"{day:02d}-{MONTH_MAP[mon_word]}")
+            date_spans.append(m.span())
     # Pattern C: `26.11.2026` or `26/11/2026`
     for m in re.finditer(r"\b(\d{1,2})[./-](\d{1,2})[./-]20\d{2}\b", lower_norm):
         d1, d2 = int(m.group(1)), int(m.group(2))
         if 1 <= d1 <= 31 and 1 <= d2 <= 12:
             dates.add(f"{d1:02d}-{d2:02d}")
+            date_spans.append(m.span())
+
+    # 3. Significant Numbers (blank out matched date spans first; skip current & adjacent years)
+    chars = list(digit_norm)
+    for start, end in date_spans:
+        chars[start:end] = [" "] * (end - start)
+    num_scan_text = "".join(chars)
+
+    curr_year = datetime.date.today().year
+    skip_years = {str(y) for y in range(curr_year - 1, curr_year + 2)}
+    numbers: set[str] = set()
+    for match in NUMBER_TOKEN_RE.finditer(num_scan_text):
+        num = match.group(0).replace(",", "")
+        if num in skip_years:
+            continue
+        if len(num.replace(".", "")) >= 2:
+            numbers.add(num)
 
     return {
-        "entities": sorted(entities)[:60],
+        "entities": capped_entities,
         "numbers": sorted(numbers)[:40],
         "dates": sorted(dates)[:15],
     }
