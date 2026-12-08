@@ -22,7 +22,6 @@ from pathlib import Path
 import random
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import docx
 try:
@@ -36,6 +35,7 @@ from pipeline.converter_extractor import extract_and_select_primary
 from pipeline.ledger import ArchiveLedger
 from pipeline.mail_intake import ingest_staged_email_bundle, is_valid_press_photo
 from pipeline.packager import package_batch_output, stage_batch_input
+from pipeline.utils import ensure_workspace_Skeleton, use_workspace_root
 
 
 def _make_docx(path: Path, paragraphs: list[str], header_text: str = "") -> Path:
@@ -77,36 +77,20 @@ def _make_png(path: Path, width: int, height: int, fill_rgb: tuple[int, int, int
 class OpenDeskSubbingPipelineTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.unedited = self.root / "workspace" / "unedited"
-        self.ready = self.root / "workspace" / "ready_for_cms"
-        self.needs_check = self.root / "workspace" / "needs_check"
-        self.staging_batch = self.root / "state" / ".staging"
-        for d in (self.unedited, self.ready, self.needs_check, self.staging_batch):
-            d.mkdir(parents=True, exist_ok=True)
+        self.root = Path(self._tmp.name).resolve()
+        self._ws_ctx = use_workspace_root(self.root)
+        paths = self._ws_ctx.__enter__()
+        ensure_workspace_Skeleton()
+        self.unedited = paths.unedited_dir
+        self.ready = paths.ready_for_cms_dir
+        self.needs_check = paths.needs_check_dir
+        self.staging_batch = paths.staging_batch_dir
 
-        self.ledger = ArchiveLedger(self.root / "state" / "archive_ledger.db")
+        self.ledger = ArchiveLedger()
         self.cfg = json.loads(json.dumps(DEFAULT_CONFIG))
 
-        # Patch workspace directory constants inside `mail_intake` and `packager`
-        self._patches = [
-            patch("pipeline.mail_intake.UNEDITED_DIR", self.unedited),
-            patch("pipeline.mail_intake.NEEDS_CHECK_DIR", self.needs_check),
-            patch("pipeline.mail_intake.PROJECT_ROOT", self.root),
-            patch("pipeline.packager.READY_FOR_CMS_DIR", self.ready),
-            patch("pipeline.packager.NEEDS_CHECK_DIR", self.needs_check),
-            patch("pipeline.packager.STAGING_BATCH_DIR", self.staging_batch),
-            patch("pipeline.packager.BATCH_IN_FILE", self.staging_batch / "batch_in.txt"),
-            patch("pipeline.packager.BATCH_MANIFEST_FILE", self.staging_batch / "batch_manifest.json"),
-            patch("pipeline.packager.BATCH_OUT_FILE", self.staging_batch / "batch_out.txt"),
-            patch("pipeline.packager.PROJECT_ROOT", self.root),
-        ]
-        for p in self._patches:
-            p.start()
-
     def tearDown(self) -> None:
-        for p in reversed(self._patches):
-            p.stop()
+        self._ws_ctx.__exit__(None, None, None)
         self._tmp.cleanup()
 
     def test_01_english_priority_over_bangla_and_pdf(self) -> None:

@@ -30,6 +30,7 @@ from typing import Any, Iterator
 
 from .utils import (
     LEDGER_DB_FILE,
+    get_paths,
     log_event,
     now_iso,
     sha256_bytes,
@@ -263,8 +264,8 @@ class ArchiveLedger:
     fingerprints persist here permanently so emails/PRs are never re-downloaded.
     """
 
-    def __init__(self, db_path: Path = LEDGER_DB_FILE) -> None:
-        self.db_path = db_path
+    def __init__(self, db_path: Path | None = None) -> None:
+        self.db_path = db_path if db_path is not None else get_paths().ledger_db_file
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 

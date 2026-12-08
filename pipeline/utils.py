@@ -11,6 +11,8 @@ Windows behave identically:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 import datetime
 import hashlib
 import logging
@@ -19,6 +21,7 @@ import os
 import re
 import shutil
 from pathlib import Path
+from typing import Iterator
 
 # ---------------------------------------------------------------------------
 # 1. PROJECT DIRECTORY CONSTANTS
@@ -49,23 +52,138 @@ NEEDS_CHECK_DIR = WORKSPACE_DIR / "needs_check"
 UPLOADED_TO_CMS_DIR = WORKSPACE_DIR / "uploaded_to_cms"
 
 
+@dataclass(frozen=True)
+class WorkspacePaths:
+    """Resolved runtime directory layout for a given workspace root."""
+
+    root: Path
+
+    @property
+    def env_file(self) -> Path:
+        return self.root / ".env"
+
+    @property
+    def config_file(self) -> Path:
+        return self.root / "config.json"
+
+    @property
+    def state_dir(self) -> Path:
+        return self.root / "state"
+
+    @property
+    def staging_batch_dir(self) -> Path:
+        return self.state_dir / ".staging"
+
+    @property
+    def batch_in_file(self) -> Path:
+        return self.staging_batch_dir / "batch_in.txt"
+
+    @property
+    def batch_manifest_file(self) -> Path:
+        return self.staging_batch_dir / "batch_manifest.json"
+
+    @property
+    def batch_out_file(self) -> Path:
+        return self.staging_batch_dir / "batch_out.txt"
+
+    @property
+    def flush_state_file(self) -> Path:
+        return self.state_dir / "last_daily_flush.json"
+
+    @property
+    def ledger_db_file(self) -> Path:
+        return self.state_dir / "archive_ledger.db"
+
+    @property
+    def lock_file(self) -> Path:
+        return self.state_dir / "pipeline.lock"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.root / "logs"
+
+    @property
+    def log_file(self) -> Path:
+        return self.logs_dir / "pipeline.log"
+
+    @property
+    def workspace_dir(self) -> Path:
+        return self.root / "workspace"
+
+    @property
+    def staging_mail_dir(self) -> Path:
+        return self.workspace_dir / ".staging_mail"
+
+    @property
+    def unedited_dir(self) -> Path:
+        return self.workspace_dir / "unedited"
+
+    @property
+    def ready_for_cms_dir(self) -> Path:
+        return self.workspace_dir / "ready_for_cms"
+
+    @property
+    def needs_check_dir(self) -> Path:
+        return self.workspace_dir / "needs_check"
+
+    @property
+    def uploaded_to_cms_dir(self) -> Path:
+        return self.workspace_dir / "uploaded_to_cms"
+
+
+_ACTIVE_PATHS = WorkspacePaths(PROJECT_ROOT)
+
+
+def get_paths() -> WorkspacePaths:
+    """Return the active `WorkspacePaths` instance (repo root by default)."""
+    return _ACTIVE_PATHS
+
+
+def reset_logger() -> None:
+    """Close and detach active file handlers so log targets can switch cleanly in tests."""
+    global _LOGGER
+    logger = logging.getLogger("opendesk_subbing")
+    for handler in list(logger.handlers):
+        try:
+            handler.close()
+        except Exception:
+            pass
+        logger.removeHandler(handler)
+    _LOGGER = None
+
+
+@contextmanager
+def use_workspace_root(root: Path) -> Iterator[WorkspacePaths]:
+    """Temporarily route all pipeline state, workspace, config, and logs to `root`."""
+    global _ACTIVE_PATHS
+    prev_paths = _ACTIVE_PATHS
+    reset_logger()
+    _ACTIVE_PATHS = WorkspacePaths(root.resolve())
+    try:
+        yield _ACTIVE_PATHS
+    finally:
+        reset_logger()
+        _ACTIVE_PATHS = prev_paths
+
+
 def ensure_workspace_Skeleton() -> None:
     """Create all runtime state, log, and workspace directories if missing."""
+    paths = get_paths()
     for folder in (
-        STATE_DIR,
-        STAGING_BATCH_DIR,
-        LOGS_DIR,
-        WORKSPACE_DIR,
-        STAGING_MAIL_DIR,
-        UNEDITED_DIR,
-        READY_FOR_CMS_DIR,
-        NEEDS_CHECK_DIR,
-        UPLOADED_TO_CMS_DIR,
+        paths.state_dir,
+        paths.staging_batch_dir,
+        paths.logs_dir,
+        paths.workspace_dir,
+        paths.staging_mail_dir,
+        paths.unedited_dir,
+        paths.ready_for_cms_dir,
+        paths.needs_check_dir,
+        paths.uploaded_to_cms_dir,
     ):
         folder.mkdir(parents=True, exist_ok=True)
     # Apply owner-only directory permissions (0700) to private runtime state & logs on POSIX
     if os.name != "nt":
-        for private_dir in (STATE_DIR, LOGS_DIR):
+        for private_dir in (paths.state_dir, paths.logs_dir):
             try:
                 private_dir.chmod(0o700)
             except OSError:
@@ -114,14 +232,15 @@ def get_logger() -> logging.Logger:
     if _LOGGER is not None:
         return _LOGGER
 
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    paths = get_paths()
+    paths.logs_dir.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("opendesk_subbing")
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
     if not logger.handlers:
         handler = RotatingFileHandler(
-            LOG_FILE,
+            paths.log_file,
             maxBytes=5 * 1024 * 1024,
             backupCount=5,
             encoding="utf-8",
@@ -300,8 +419,8 @@ class ProcessLock:
     if a previous process crashed or lost power.
     """
 
-    def __init__(self, lock_path: Path = LOCK_FILE, max_stale_seconds: int = 7200) -> None:
-        self.lock_path = lock_path
+    def __init__(self, lock_path: Path | None = None, max_stale_seconds: int = 7200) -> None:
+        self.lock_path = lock_path if lock_path is not None else get_paths().lock_file
         self.max_stale_seconds = max_stale_seconds
         self.acquired = False
 
