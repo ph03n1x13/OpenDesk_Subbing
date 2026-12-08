@@ -7,6 +7,7 @@ SQLite `kv_state` — zero JSON sidecar files.
 
 from __future__ import annotations
 
+from collections import deque
 import datetime
 import time
 from typing import Any
@@ -165,6 +166,30 @@ def build_batch_slices(
 # ---------------------------------------------------------------------------
 # 3. BATCH RESULT COMMIT & RUNNERS
 # ---------------------------------------------------------------------------
+def _is_content_or_parse_failure(result: LLMCallResult) -> bool:
+    """Distinguish per-slice content/schema/truncation failures from provider-wide outages."""
+    if result.truncated:
+        return True
+    if result.http_status in (401, 403, 429, 500, 502, 503, 504):
+        return False
+    if result.http_status in (200, 400, 422):
+        return True
+    msg = (result.error_message or "").lower()
+    return any(
+        tok in msg
+        for tok in (
+            "json",
+            "parse",
+            "validation",
+            "blocked",
+            "empty",
+            "zero story",
+            "matched 0",
+            "truncated",
+        )
+    )
+
+
 def _apply_batch_results(
     result: LLMCallResult,
     slice_stories: list[dict[str, Any]],
@@ -199,7 +224,7 @@ def _apply_batch_results(
         clean_stats = [s.strip() for s in edited.statistics if s.strip()]
         clean_flags = [f.strip() for f in edited.to_check if f.strip()]
 
-        store.save_edited_story(
+        saved = store.save_edited_story(
             story_id,
             headline=edited.headline.strip(),
             subhead=edited.subhead.strip(),
@@ -208,7 +233,18 @@ def _apply_batch_results(
             flags=clean_flags,
             provider=result.provider,
             model=result.model,
+            expected_status="QUEUED",
+            expected_updated_at=st.get("updated_at"),
+            force_overwrite=False,
         )
+        if not saved:
+            log_event(
+                "STORY_SKIP_MODIFIED",
+                f"{story_id} was modified/archived while batch ran; skipping overwrite",
+                also_print=True,
+            )
+            continue
+
         store.log_activity(
             "STORY_READY",
             f"{story_id} edited via {result.provider}/{result.model}: {edited.headline.strip()[:80]}",
@@ -253,18 +289,25 @@ def run_pending_batches_if_triggered(
         return {"triggered": False, "edited": 0, "failed": len(queued), "reason": msg}
 
     log_event("BATCH_START", reason, also_print=True)
-    slices = build_batch_slices(queued, batch_cfg)
+    pending_slices: deque[list[dict[str, Any]]] = deque(build_batch_slices(queued, batch_cfg))
     cooldown_sec = float(batch_cfg.get("cooldown_seconds_between_calls", 65))
 
     total_edited = 0
     total_failed = 0
     slot_recorded = False
     last_error = ""
+    call_idx = 0
 
-    for idx, pr_slice in enumerate(slices):
-        if idx > 0 and cooldown_sec > 0:
-            log_event("RPM_COOLDOWN", f"Sleeping {cooldown_sec:.0f}s before slice {idx + 1}/{len(slices)}", also_print=True)
+    while pending_slices:
+        pr_slice = pending_slices.popleft()
+        if call_idx > 0 and cooldown_sec > 0:
+            log_event(
+                "RPM_COOLDOWN",
+                f"Sleeping {cooldown_sec:.0f}s before next slice ({len(pending_slices) + 1} remaining)",
+                also_print=True,
+            )
             time.sleep(cooldown_sec)
+        call_idx += 1
 
         total_words = sum(int(st.get("word_count") or 0) for st in pr_slice)
         batch_id = f"batch_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -290,8 +333,38 @@ def run_pending_batches_if_triggered(
         )
 
         if not result.success:
-            delay_sec = _record_abort_backoff(store)
             last_error = result.error_message
+            if _is_content_or_parse_failure(result):
+                if len(pr_slice) > 1:
+                    mid = len(pr_slice) // 2
+                    left, right = pr_slice[:mid], pr_slice[mid:]
+                    log_event(
+                        "BATCH_SPLIT",
+                        f"Splitting failed {len(pr_slice)}-PR slice into {len(left)} + {len(right)} ({result.error_message[:140]})",
+                        also_print=True,
+                    )
+                    pending_slices.appendleft(right)
+                    pending_slices.appendleft(left)
+                    continue
+
+                solo_id = pr_slice[0]["id"]
+                retries = store.increment_retry(solo_id)
+                total_failed += 1
+                log_event(
+                    "SOLO_EDIT_FAIL",
+                    f"{solo_id} failed LLM edit (retry {retries}/{MAX_ITEM_RETRIES}): {result.error_message[:160]}",
+                    also_print=True,
+                )
+                if retries >= MAX_ITEM_RETRIES:
+                    q_reason = (
+                        f"Failed LLM edit {MAX_ITEM_RETRIES} times "
+                        f"({result.error_message[:180]}); review raw source."
+                    )
+                    store.mark_needs_check(solo_id, q_reason)
+                    store.log_activity("NEEDS_CHECK", f"{solo_id}: {q_reason}", story_id=solo_id)
+                continue
+
+            delay_sec = _record_abort_backoff(store)
             store.log_activity("BATCH_ABORT", f"LLM batch failed ({result.error_message}); backoff {delay_sec:.0f}s")
             log_event("BATCH_ABORT", f"LLM batch failed ({result.error_message}); backoff {delay_sec:.0f}s", also_print=True)
             total_failed += len(pr_slice)
@@ -358,10 +431,42 @@ def reedit_single_story(
     if not result.success:
         return {"ok": False, "error": result.error_message}
 
-    ok_cnt, _ = _apply_batch_results(result, [story], store)
-    if ok_cnt == 0:
-        return {"ok": False, "error": "LLM response did not contain a valid edited story for this ticket."}
+    edited = result.stories_by_ticket.get(story_id)
+    body_words = (
+        sum(len(p.split()) for p in edited.body_paragraphs)
+        if edited is not None
+        else 0
+    )
+    if edited is None or not edited.headline.strip() or body_words < MIN_EDITED_WORDS:
+        return {
+            "ok": False,
+            "error": "LLM response did not contain a valid edited story for this ticket; previous copy left unchanged.",
+        }
 
+    clean_paras = [p.strip() for p in edited.body_paragraphs if p.strip()]
+    clean_stats = [s.strip() for s in edited.statistics if s.strip()]
+    clean_flags = [f.strip() for f in edited.to_check if f.strip()]
+
+    saved = store.save_edited_story(
+        story_id,
+        headline=edited.headline.strip(),
+        subhead=edited.subhead.strip(),
+        body_paragraphs=clean_paras,
+        statistics=clean_stats,
+        flags=clean_flags,
+        provider=result.provider,
+        model=result.model,
+        force_overwrite=True,
+    )
+    if not saved:
+        return {"ok": False, "error": f"Story '{story_id}' no longer exists."}
+
+    store.log_activity(
+        "STORY_REEDITED",
+        f"{story_id} re-edited via {result.provider}/{result.model}: {edited.headline.strip()[:80]}",
+        story_id=story_id,
+    )
+    log_event("STORY_READY", f"{story_id} -> {edited.headline.strip()[:80]}", also_print=True)
     return {"ok": True, "story": store.get_story_detail(story_id)}
 
 

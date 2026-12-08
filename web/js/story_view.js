@@ -38,6 +38,39 @@ function formatBytes(n) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+async function copyTextToClipboard(text) {
+  if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy textarea copy (e.g. non-focused or permission-blocked)
+    }
+  }
+  const prevFocus = document.activeElement;
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "-9999px";
+  ta.style.left = "-9999px";
+  ta.style.opacity = "0";
+  document.body.append(ta);
+  try {
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    ta.remove();
+    if (prevFocus && typeof prevFocus.focus === "function" && prevFocus.isConnected) {
+      prevFocus.focus({ preventScroll: true });
+    }
+  }
+}
+
 export function buildCmsTextFromFields(headline, subhead, bodyText) {
   const h = (headline || "").trim();
   const s = (subhead || "").trim();
@@ -114,6 +147,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
   const {
     onStoryUpdated,
     onRefreshAll,
+    onSelectStory,
     onToast,
     onOpenLightbox,
     initialTab = null,
@@ -127,81 +161,136 @@ export function renderStoryWorkspace(container, story, callbacks) {
   let showReeditBar = false;
   let dirty = false;
   let saving = false;
+  let pendingSave = false;
+  let destroyed = false;
+  let rev = 0;
+  let savedRev = 0;
   let saveTimer = null;
+  let confirmDeleteTimer = null;
+  let currentSavePromise = null;
 
   let draftHeadline = story.headline || story.subject || "";
   let draftSubhead = story.subhead || "";
   let draftBody = (story.body_paragraphs || []).join("\n\n");
   let draftCheckedFlags = new Set(story.checked_flags || []);
+  let draftReeditInstruction = "";
+  let draftSalvageText = "";
 
+  const isCopyEditable = story.status === "READY" || story.status === "PUBLISHED";
   const photos = (story.attachments || []).filter((a) => a.role === "photo");
   const sourceDocs = (story.attachments || []).filter((a) => a.role !== "photo");
   const relatedStories = story.related_stories || [];
 
   let saveIndicatorEl = null;
+  let activeLayoutCleanup = null;
 
   function setSaveIndicator(text) {
-    if (saveIndicatorEl) saveIndicatorEl.textContent = text;
+    if (saveIndicatorEl && !destroyed) saveIndicatorEl.textContent = text;
   }
 
-  async function saveEditsNow() {
-    if (!dirty || saving) return;
+  function clearSaveTimer() {
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
-    saving = true;
-    setSaveIndicator("Saving...");
-    try {
-      const paras = draftBody
-        .split(/\n{2,}/)
-        .map((p) => p.trim())
-        .filter(Boolean);
-      const updated = await api.patchStory(story.id, {
-        headline: draftHeadline,
-        subhead: draftSubhead,
-        body_paragraphs: paras,
-      });
-      dirty = false;
-      setSaveIndicator("Saved");
-      onStoryUpdated(updated, { quiet: true });
-    } catch (err) {
-      setSaveIndicator("Save failed");
-      onToast(err.message);
-    } finally {
-      saving = false;
+  }
+
+  function destroy() {
+    destroyed = true;
+    clearSaveTimer();
+    if (confirmDeleteTimer) {
+      clearTimeout(confirmDeleteTimer);
+      confirmDeleteTimer = null;
+    }
+    if (activeLayoutCleanup) {
+      activeLayoutCleanup();
+      activeLayoutCleanup = null;
     }
   }
 
+  async function saveEditsNow() {
+    if (!isCopyEditable || destroyed) return;
+    clearSaveTimer();
+    if (saving) {
+      if (dirty || rev > savedRev) pendingSave = true;
+      if (currentSavePromise) await currentSavePromise;
+      return;
+    }
+    if (!dirty && rev <= savedRev) return;
+
+    const runSave = async () => {
+      saving = true;
+      setSaveIndicator("Saving...");
+      const snapRev = rev;
+      const snapHeadline = draftHeadline;
+      const snapSubhead = draftSubhead;
+      const snapBody = draftBody;
+      try {
+        const paras = snapBody
+          .split(/\n{2,}/)
+          .map((p) => p.trim())
+          .filter(Boolean);
+        const updated = await api.patchStory(story.id, {
+          headline: snapHeadline,
+          subhead: snapSubhead,
+          body_paragraphs: paras,
+        });
+        savedRev = snapRev;
+        if (rev === snapRev) {
+          dirty = false;
+          setSaveIndicator("Saved");
+        } else {
+          dirty = true;
+          setSaveIndicator("Unsaved");
+        }
+        if (!destroyed) {
+          story = updated;
+          onStoryUpdated(updated, { quiet: true });
+        }
+      } catch (err) {
+        setSaveIndicator("Save failed");
+        if (!destroyed) onToast(err.message);
+      } finally {
+        saving = false;
+        currentSavePromise = null;
+        if (!destroyed && (pendingSave || rev > savedRev)) {
+          pendingSave = false;
+          await saveEditsNow();
+        }
+      }
+    };
+
+    currentSavePromise = runSave();
+    await currentSavePromise;
+  }
+
   function scheduleSave() {
+    if (!isCopyEditable || destroyed) return;
+    rev += 1;
     dirty = true;
     setSaveIndicator("Unsaved");
-    if (saveTimer) clearTimeout(saveTimer);
+    clearSaveTimer();
     saveTimer = setTimeout(() => {
       saveEditsNow();
     }, 900);
   }
 
   async function copyCleanCms() {
-    if (dirty) await saveEditsNow();
-    const text =
-      story.status === "READY" || story.status === "PUBLISHED"
-        ? buildCmsTextFromFields(draftHeadline, draftSubhead, draftBody)
-        : story.raw_text || "";
+    if (dirty || saving) await saveEditsNow();
+    const text = isCopyEditable
+      ? buildCmsTextFromFields(draftHeadline, draftSubhead, draftBody)
+      : story.raw_text || "";
     if (!text.trim()) {
       onToast("Nothing to copy yet.");
       return;
     }
-    try {
-      await navigator.clipboard.writeText(text.trim() + "\n");
-      onToast("Copied clean copy for CMS.");
-    } catch {
-      onToast("Clipboard blocked by browser; select text manually.");
-    }
+    const ok = await copyTextToClipboard(text.trim() + "\n");
+    if (ok) onToast("Copied clean copy for CMS.");
+    else onToast("Clipboard blocked by browser; select text manually.");
   }
 
   async function togglePublished() {
-    if (dirty) await saveEditsNow();
+    if (dirty || saving) await saveEditsNow();
     const nextStatus = story.status === "PUBLISHED" ? "READY" : "PUBLISHED";
     try {
       const updated = await api.patchStory(story.id, { status: nextStatus });
@@ -214,6 +303,16 @@ export function renderStoryWorkspace(container, story, callbacks) {
   }
 
   async function runReedit(instruction, btnEl) {
+    if (story.editor_edited || story.status === "PUBLISHED" || dirty) {
+      const msg =
+        story.status === "PUBLISHED"
+          ? "This story is already marked Published. Re-editing with AI will replace its copy and move it back to Ready. Continue?"
+          : "This story has manual edits. Re-editing with AI will replace your current copy. Continue?";
+      if (!window.confirm(msg)) return;
+    }
+    clearSaveTimer();
+    dirty = false;
+    pendingSave = false;
     if (btnEl) btnEl.disabled = true;
     try {
       const updated = await api.reeditStory(story.id, instruction);
@@ -223,7 +322,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
     } catch (err) {
       onToast(err.message);
     } finally {
-      if (btnEl) btnEl.disabled = false;
+      if (btnEl && btnEl.isConnected) btnEl.disabled = false;
     }
   }
 
@@ -287,6 +386,8 @@ export function renderStoryWorkspace(container, story, callbacks) {
       ? el("button", {
           className: `btn btn-secondary${showReeditBar ? " is-active" : ""}`,
           type: "button",
+          "aria-expanded": String(showReeditBar),
+          "aria-pressed": String(showReeditBar),
           textContent: story.status === "QUEUED" ? "Edit Now" : "Re-edit",
           onClick: () => {
             showReeditBar = !showReeditBar;
@@ -313,6 +414,10 @@ export function renderStoryWorkspace(container, story, callbacks) {
     });
 
     let confirmDelete = false;
+    if (confirmDeleteTimer) {
+      clearTimeout(confirmDeleteTimer);
+      confirmDeleteTimer = null;
+    }
     const delBtn = el("button", {
       className: "btn btn-ghost",
       type: "button",
@@ -321,16 +426,22 @@ export function renderStoryWorkspace(container, story, callbacks) {
         if (!confirmDelete) {
           confirmDelete = true;
           delBtn.textContent = "Confirm delete?";
-          delBtn.classList.add("meta-caution");
-          setTimeout(() => {
-            if (confirmDelete) {
+          delBtn.classList.add("btn-danger-confirm");
+          confirmDeleteTimer = setTimeout(() => {
+            confirmDeleteTimer = null;
+            if (confirmDelete && delBtn.isConnected) {
               confirmDelete = false;
               delBtn.textContent = "Delete";
-              delBtn.classList.remove("meta-caution");
+              delBtn.classList.remove("btn-danger-confirm");
             }
           }, 3500);
           return;
         }
+        if (confirmDeleteTimer) {
+          clearTimeout(confirmDeleteTimer);
+          confirmDeleteTimer = null;
+        }
+        destroy();
         delBtn.disabled = true;
         try {
           await api.deleteStory(story.id);
@@ -366,13 +477,18 @@ export function renderStoryWorkspace(container, story, callbacks) {
       const instrInput = el("input", {
         type: "text",
         className: "input input-compact",
+        "aria-label": "Re-edit instruction",
         placeholder: "Optional note (e.g. Lead with the Tk5,000 crore investment figure)",
+      });
+      instrInput.value = draftReeditInstruction;
+      instrInput.addEventListener("input", () => {
+        draftReeditInstruction = instrInput.value;
       });
       const goBtn = el("button", {
         className: "btn btn-primary btn-sm",
         type: "button",
         textContent: "Run Edit",
-        onClick: () => runReedit(instrInput.value.trim(), goBtn),
+        onClick: () => runReedit(draftReeditInstruction.trim(), goBtn),
       });
       const cancelBtn = el("button", {
         className: "btn btn-ghost btn-sm",
@@ -395,6 +511,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
         className: `subtab${activeTab === "edit" ? " is-active" : ""}`,
         type: "button",
         role: "tab",
+        "aria-selected": String(activeTab === "edit"),
         textContent: "Edit Copy",
         onClick: () => {
           activeTab = "edit";
@@ -406,6 +523,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
         className: `subtab${activeTab === "split" ? " is-active" : ""}`,
         type: "button",
         role: "tab",
+        "aria-selected": String(activeTab === "split"),
         textContent: activeCompareId ? "Split: Related PR | Edited" : "Split: Source | Edited",
         onClick: () => {
           activeTab = "split";
@@ -416,6 +534,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
         className: `subtab${activeTab === "media" ? " is-active" : ""}`,
         type: "button",
         role: "tab",
+        "aria-selected": String(activeTab === "media"),
         textContent: `Photos & Source (${mediaCount})`,
         onClick: () => {
           activeTab = "media";
@@ -444,9 +563,14 @@ export function renderStoryWorkspace(container, story, callbacks) {
       scroll.append(renderEditTab(banners));
     }
 
+    if (activeLayoutCleanup) {
+      activeLayoutCleanup();
+      activeLayoutCleanup = null;
+    }
+
     // Auto-size textareas once mounted
     const resizeAll = () => {
-      if (!scroll.isConnected || scroll.offsetParent === null) return;
+      if (destroyed || !scroll.isConnected || scroll.offsetParent === null) return;
       scroll.querySelectorAll("textarea.ed-headline, textarea.ed-subhead, textarea.ed-body").forEach(autoResize);
     };
     requestAnimationFrame(resizeAll);
@@ -455,9 +579,8 @@ export function renderStoryWorkspace(container, story, callbacks) {
     }
 
     const onLayoutChange = () => {
-      if (!scroll.isConnected) {
-        window.removeEventListener("opendesk:appearance-changed", onLayoutChange);
-        window.removeEventListener("resize", onLayoutChange);
+      if (destroyed || !scroll.isConnected) {
+        if (activeLayoutCleanup) activeLayoutCleanup();
         return;
       }
       if (scroll.offsetParent === null) return;
@@ -465,10 +588,77 @@ export function renderStoryWorkspace(container, story, callbacks) {
     };
     window.addEventListener("opendesk:appearance-changed", onLayoutChange);
     window.addEventListener("resize", onLayoutChange);
+    activeLayoutCleanup = () => {
+      window.removeEventListener("opendesk:appearance-changed", onLayoutChange);
+      window.removeEventListener("resize", onLayoutChange);
+    };
   }
 
   function buildContextualBanners() {
     const nodes = [];
+
+    // RELATED story context banner (links back to primary story + allows promoting directly)
+    if (story.status === "RELATED") {
+      const parent = story.parent_story;
+      const openParentBtn =
+        parent && onSelectStory
+          ? el("button", {
+              className: "btn btn-secondary btn-sm",
+              type: "button",
+              textContent: `Open ${parent.id}`,
+              onClick: () => onSelectStory(parent.id, parent.status),
+            })
+          : null;
+      const promoteSelfBtn = el("button", {
+        className: "btn btn-primary btn-sm",
+        type: "button",
+        textContent: "Promote to Queue",
+        onClick: async () => {
+          promoteSelfBtn.disabled = true;
+          try {
+            const updated = await api.patchStory(story.id, { status: "QUEUED" });
+            onToast(`Promoted ${story.id} to edit queue.`);
+            onStoryUpdated(updated);
+            onRefreshAll();
+          } catch (err) {
+            onToast(err.message);
+            if (promoteSelfBtn.isConnected) promoteSelfBtn.disabled = false;
+          }
+        },
+      });
+      nodes.push(
+        el(
+          "div",
+          { className: "banner" },
+          el(
+            "div",
+            { className: "banner-row" },
+            el(
+              "div",
+              {},
+              el(
+                "div",
+                { className: "banner-title-row" },
+                el("span", { className: "dot dot-caution" }),
+                el("div", {
+                  className: "banner-title",
+                  textContent: parent
+                    ? `Related same-event PR linked to ${parent.id}`
+                    : "Related same-event PR (parked for comparison)",
+                })
+              ),
+              el("div", {
+                className: "banner-detail",
+                textContent:
+                  (parent ? `Primary story: ${parent.headline || parent.subject}. ` : "") +
+                  (story.quarantine_reason || "Compare angles before promoting to the edit queue."),
+              })
+            ),
+            el("div", { className: "banner-actions" }, openParentBtn, promoteSelfBtn)
+          )
+        )
+      );
+    }
 
     // Related same-event PRs banner
     if (relatedStories.length > 0) {
@@ -533,35 +723,41 @@ export function renderStoryWorkspace(container, story, callbacks) {
       const pasteArea = el("textarea", {
         className: "textarea",
         rows: 5,
+        "aria-label": "Recovered press release text",
         placeholder: "Paste clean Unicode text recovered from the Bijoy file or scanned PDF...",
+      });
+      pasteArea.value = draftSalvageText;
+      pasteArea.addEventListener("input", () => {
+        draftSalvageText = pasteArea.value;
       });
       const salvageBtn = el("button", {
         className: "btn btn-primary btn-sm",
         type: "button",
         textContent: "Save Text & Queue for Editing",
         onClick: async () => {
-          const text = pasteArea.value.trim();
-          if (text.split(/\s+/).length < 15) {
+          const text = draftSalvageText.trim();
+          if (text.split(/\s+/).filter(Boolean).length < 15) {
             onToast("Paste at least 15 words of readable press release text.");
             return;
           }
           salvageBtn.disabled = true;
           try {
             const updated = await api.patchStory(story.id, { raw_text: text, status: "QUEUED" });
+            draftSalvageText = "";
             onToast("Recovered text saved and queued for editing.");
             onStoryUpdated(updated);
             onRefreshAll();
           } catch (err) {
             onToast(err.message);
           } finally {
-            salvageBtn.disabled = false;
+            if (salvageBtn.isConnected) salvageBtn.disabled = false;
           }
         },
       });
       nodes.push(
         el(
           "div",
-          { className: "banner banner-warn" },
+          { className: "banner" },
           el(
             "div",
             { className: "banner-title-row" },
@@ -589,7 +785,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
       nodes.push(
         el(
           "div",
-          { className: "banner banner-neutral" },
+          { className: "banner" },
           el(
             "div",
             { className: "banner-row" },
@@ -612,10 +808,27 @@ export function renderStoryWorkspace(container, story, callbacks) {
   }
 
   function buildEditorFields() {
-    if (story.status === "NEEDS_CHECK") {
+    if (!isCopyEditable) {
       const nodes = [
         el("h2", { className: "story-title-static", textContent: story.subject || story.primary_filename || story.id }),
       ];
+      if (story.status === "QUEUED") {
+        nodes.push(
+          el("p", {
+            className: "field-hint",
+            textContent:
+              "Copy fields become editable once the batch finishes or after clicking 'Edit This Now'.",
+          })
+        );
+      } else if (story.status === "RELATED") {
+        nodes.push(
+          el("p", {
+            className: "field-hint",
+            textContent:
+              "Inspect the raw press release on the left, open the primary story to compare side-by-side, or promote this PR to the edit queue.",
+          })
+        );
+      }
       if ((story.email_body_note || "").trim()) {
         nodes.push(
           el(
@@ -694,12 +907,14 @@ export function renderStoryWorkspace(container, story, callbacks) {
       nodes.push(el("div", { className: "editorial-section" }, el("h3", { textContent: "Key Statistics" }), ul));
     }
 
-    // TO CHECK interactive checklist
-    const flags = (story.flags || []).filter((f) => f && !f.toLowerCase().startsWith("none:"));
-    if (flags.length > 0) {
+    // TO CHECK interactive checklist (preserve original server flag indices)
+    const flagEntries = (story.flags || [])
+      .map((text, origIdx) => ({ text, origIdx }))
+      .filter(({ text }) => text && !text.trim().toLowerCase().startsWith("none:"));
+    if (flagEntries.length > 0) {
       const list = el("div", { className: "flags-list" });
-      flags.forEach((flagText, idx) => {
-        const checked = draftCheckedFlags.has(idx);
+      for (const { text: flagText, origIdx } of flagEntries) {
+        const checked = draftCheckedFlags.has(origIdx);
         const cb = el("input", { type: "checkbox", checked });
         const row = el(
           "label",
@@ -709,25 +924,28 @@ export function renderStoryWorkspace(container, story, callbacks) {
           el("span", { textContent: flagText })
         );
         cb.addEventListener("change", async () => {
-          if (cb.checked) draftCheckedFlags.add(idx);
-          else draftCheckedFlags.delete(idx);
+          if (cb.checked) draftCheckedFlags.add(origIdx);
+          else draftCheckedFlags.delete(origIdx);
           row.classList.toggle("is-checked", cb.checked);
           try {
             const updated = await api.patchStory(story.id, {
               checked_flags: Array.from(draftCheckedFlags),
             });
-            onStoryUpdated(updated, { quiet: true });
+            if (!destroyed) {
+              story = updated;
+              onStoryUpdated(updated, { quiet: true });
+            }
           } catch (err) {
             onToast(err.message);
           }
         });
         list.append(row);
-      });
+      }
       nodes.push(
         el(
           "div",
           { className: "editorial-section" },
-          el("h3", { textContent: `To Check (${flags.length})` }),
+          el("h3", { textContent: `To Check (${flagEntries.length})` }),
           list
         )
       );
@@ -885,6 +1103,9 @@ export function renderStoryWorkspace(container, story, callbacks) {
   return {
     copyCleanCms,
     saveEditsNow,
+    flush: saveEditsNow,
+    destroy,
+    isDirty: () => dirty || saving || pendingSave,
     resizeEditors,
   };
 }

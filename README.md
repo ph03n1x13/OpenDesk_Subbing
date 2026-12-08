@@ -49,7 +49,7 @@ python3 run_pipeline.py
 run_pipeline.py   CLI entry point and server launcher
 pipeline/         IMAP intake, extraction, dedup, SQLite store, LLM client, FastAPI app
 web/              Static HTML/CSS/JS frontend (no Node or build step)
-style_guide.md    British English newsroom style rules
+style_guide.md    British English newsroom style rules (UI edits save to state/style_guide.md)
 state/desk.db     SQLite database (created at runtime, gitignored)
 blobs/            Content-addressed attachments & photos (created at runtime, gitignored)
 ```

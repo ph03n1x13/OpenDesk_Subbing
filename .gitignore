@@ -29,11 +29,16 @@ logs/
 *.db-shm
 *.lock
 
-# Archives & temp files
+# Archives, PR documents & temp files
 *.zip
 *.tar
 *.tar.gz
 *.tgz
+*.docx
+*.doc
+*.pdf
+*.rtf
+*.odt
 *.bak
 *.tmp
 

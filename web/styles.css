@@ -387,7 +387,8 @@ html, body {
   color: var(--ink);
   border-color: var(--border);
 }
-.btn-secondary:hover:not(:disabled) {
+.btn-secondary:hover:not(:disabled),
+.btn-secondary.is-active {
   background: var(--bg-hover);
   border-color: var(--border-strong);
 }
@@ -400,6 +401,14 @@ html, body {
 .btn-ghost.is-active {
   background: var(--bg-hover);
   color: var(--ink);
+}
+
+.btn.btn-danger-confirm,
+.btn.btn-danger-confirm:hover:not(:disabled) {
+  color: var(--caution-ink);
+  border-color: var(--caution-ink);
+  background: var(--bg-hover);
+  font-weight: 600;
 }
 
 .btn:disabled,

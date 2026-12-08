@@ -30,6 +30,7 @@ from pathlib import Path
 import re
 import ssl
 import tempfile
+import threading
 from typing import Any
 import zipfile
 
@@ -40,6 +41,7 @@ except ImportError:  # pragma: no cover
 
 from .config import Secrets
 from .extractor import (
+    MIN_WORDS_VALID_PR,
     clean_whitespace,
     count_words,
     extract_and_select_primary,
@@ -65,6 +67,21 @@ _BARE_ADDR_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
 IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 HEADER_FETCH_BATCH_SIZE = 50
 UID_IN_FETCH_RE = re.compile(rb"\bUID\s+(\d+)\b", re.IGNORECASE)
+_INGEST_LOCK = threading.Lock()
+
+
+def _parse_email_date_iso(raw_date: str) -> str:
+    """Parse an RFC 2822 email Date header into consistent local ISO-8601 format."""
+    val = (raw_date or "").strip()
+    if not val:
+        return now_iso()
+    try:
+        dt = email.utils.parsedate_to_datetime(val)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        return dt.replace(microsecond=0).isoformat()
+    except Exception:
+        return now_iso()
 
 
 def _format_imap_date(d: datetime.date) -> str:
@@ -328,8 +345,12 @@ def ingest_bundle(
     docs = list(doc_items or [])
     photos = list(photo_items or [])
     recv_ts = received_at or now_iso()
-    clean_body_note = strip_signature_for_note(body_text)
     has_docs = len(docs) > 0
+    if source_type == "upload" and not has_docs:
+        # Preserve manually pasted PR copy intact (do not split on `--` signature dividers)
+        clean_body_note = clean_whitespace(body_text)
+    else:
+        clean_body_note = strip_signature_for_note(body_text)
 
     def _record_email(disposition: str, story_id: str | None = None) -> None:
         if source_type == "email" and imap_key:
@@ -363,10 +384,11 @@ def ingest_bundle(
         body_used_as_pr = False
 
         if selected is None and not has_docs:
-            if (
-                bool(intake_cfg.get("accept_email_body_when_no_doc_attached", True))
-                and count_words(clean_body_note) >= 25
-            ):
+            min_body_words = MIN_WORDS_VALID_PR if source_type == "upload" else 25
+            allow_body = source_type == "upload" or bool(
+                intake_cfg.get("accept_email_body_when_no_doc_attached", True)
+            )
+            if allow_body and count_words(clean_body_note) >= min_body_words:
                 body_file = tmp_dir / "email_body_pr.txt"
                 atomic_write_text(body_file, clean_body_note + "\n")
                 fallback_outcome = extract_and_select_primary(
@@ -381,7 +403,7 @@ def ingest_bundle(
         selected_orig_name = ""
         if selected is not None:
             if body_used_as_pr:
-                selected_orig_name = "email_body_pr.txt"
+                selected_orig_name = "pasted_pr.txt" if source_type == "upload" else "email_body_pr.txt"
             else:
                 try:
                     idx_match = doc_paths.index(selected.original_path)
@@ -389,99 +411,162 @@ def ingest_bundle(
                 except ValueError:
                     selected_orig_name = selected.original_name
 
-        # Step B: Unreadable / Bijoy / Scanned PDF / Empty
-        if selected is None:
-            if not has_docs and not photos:
-                _record_email("NO_CONTENT")
-                log_event("SKIP_EMPTY", f"No PR document or usable body from {outer_sender} | {subject}")
-                return {"disposition": "NO_CONTENT", "story_id": None}
+        # Serialize dedup evaluation + SQLite persistence across concurrent poll/upload threads
+        with _INGEST_LOCK:
+            # Step B: Unreadable / Bijoy / Scanned PDF / Empty
+            if selected is None:
+                if not has_docs and not photos:
+                    _record_email("NO_CONTENT")
+                    log_event("SKIP_EMPTY", f"No PR document or usable body from {outer_sender} | {subject}")
+                    return {
+                        "disposition": "NO_CONTENT",
+                        "story_id": None,
+                        "reason": (
+                            f"Need at least {MIN_WORDS_VALID_PR} words of readable press release text or a supported document."
+                            if source_type == "upload"
+                            else "No PR document or usable email body."
+                        ),
+                    }
 
-            fallback_subj = (
-                subject.strip()
-                or (Path(docs[0]["filename"]).stem.replace("_", " ").strip() if docs else "Untitled PR")
-            )
-            reason_lines = [
-                f"{Path(fname).name.split('_', 1)[-1] if '_' in fname else fname}: {rsn}"
-                for fname, rsn in outcome.rejected_reasons
-            ]
-            quarantine_reason = (
-                "; ".join(reason_lines)
-                if reason_lines
-                else "No readable English or UTF-8 Bengali document found (images only or text too short)."
-            )
-            story_id, seq_num, day_date = store.allocate_ticket_id()
-            store.create_story(
-                story_id=story_id,
-                day_date=day_date,
-                seq_num=seq_num,
-                status="NEEDS_CHECK",
-                source_type=source_type,
-                sender=outer_sender,
-                forwarded_from=forwarded_sender,
-                subject=fallback_subj,
-                received_at=recv_ts,
-                primary_filename=docs[0]["filename"] if docs else None,
-                detected_language="unknown",
-                word_count=0,
-                email_body_note=clean_body_note,
-                raw_text="",
-                quarantine_reason=quarantine_reason,
-            )
-            _attach_files_to_story(store, story_id, docs, photos)
-            _record_email("NEEDS_CHECK", story_id)
-            store.log_activity("NEEDS_CHECK", f"{story_id} quarantined: {quarantine_reason}", story_id=story_id)
-            log_event("NEEDS_CHECK", f"Quarantined '{fallback_subj}' -> {story_id} ({quarantine_reason})", also_print=True)
-            return {"disposition": "NEEDS_CHECK", "story_id": story_id, "reason": quarantine_reason}
-
-        effective_subject = (
-            subject.strip()
-            or Path(selected_orig_name).stem.replace("_", " ").strip()
-            or "Press Release"
-        )
-
-        # Step C: 4-Gate Deduplication
-        decision, norm_sha, shingles, anchors = store.evaluate_duplication(
-            file_sha256=selected.file_sha256,
-            extracted_text=selected.extracted_text,
-            dedup_cfg=dedup_cfg,
-        )
-
-        # Gate 3 / 4A: Exact or Cross-Format Duplicate
-        if decision.kind == "EXACT_OR_FORMAT_DUP" and decision.matched_ticket_id:
-            rescued = 0
-            if bool(dedup_cfg.get("rescue_new_photos_from_duplicates", True)) and photos:
-                rescued = store.rescue_photos_into_story(
-                    decision.matched_ticket_id,
-                    photos,
-                    rescued_from=f"{outer_sender} ({selected_orig_name})",
+                fallback_subj = (
+                    subject.strip()
+                    or (Path(docs[0]["filename"]).stem.replace("_", " ").strip() if docs else "Untitled PR")
                 )
-            _record_email("SKIPPED_DUP", decision.matched_ticket_id)
-            store.log_activity(
-                "SKIPPED_DUP",
-                f"Skipped duplicate '{selected_orig_name}' ({decision.reason})",
-                story_id=decision.matched_ticket_id,
-            )
-            log_event(
-                "SKIPPED_DUP",
-                f"'{selected_orig_name}' from {outer_sender} -> {decision.reason}",
-                also_print=True,
-            )
-            return {
-                "disposition": "SKIPPED_DUP",
-                "story_id": decision.matched_ticket_id,
-                "rescued_photos": rescued,
-                "reason": decision.reason,
-            }
+                reason_lines = [
+                    f"{Path(fname).name.split('_', 1)[-1] if '_' in fname else fname}: {rsn}"
+                    for fname, rsn in outcome.rejected_reasons
+                ]
+                quarantine_reason = (
+                    "; ".join(reason_lines)
+                    if reason_lines
+                    else "No readable English or UTF-8 Bengali document found (images only or text too short)."
+                )
+                story_id, seq_num, day_date = store.allocate_ticket_id()
+                store.create_story(
+                    story_id=story_id,
+                    day_date=day_date,
+                    seq_num=seq_num,
+                    status="NEEDS_CHECK",
+                    source_type=source_type,
+                    sender=outer_sender,
+                    forwarded_from=forwarded_sender,
+                    subject=fallback_subj,
+                    received_at=recv_ts,
+                    primary_filename=docs[0]["filename"] if docs else None,
+                    detected_language="unknown",
+                    word_count=0,
+                    email_body_note=clean_body_note,
+                    raw_text="",
+                    quarantine_reason=quarantine_reason,
+                )
+                _attach_files_to_story(store, story_id, docs, photos)
+                _record_email("NEEDS_CHECK", story_id)
+                store.log_activity("NEEDS_CHECK", f"{story_id} quarantined: {quarantine_reason}", story_id=story_id)
+                log_event("NEEDS_CHECK", f"Quarantined '{fallback_subj}' -> {story_id} ({quarantine_reason})", also_print=True)
+                return {"disposition": "NEEDS_CHECK", "story_id": story_id, "reason": quarantine_reason}
 
-        # Gate 4B: Same Event, Different Angle -> create linked RELATED story
-        if decision.kind == "SAME_EVENT_DIFF_ANGLE" and decision.matched_ticket_id:
+            effective_subject = (
+                subject.strip()
+                or Path(selected_orig_name).stem.replace("_", " ").strip()
+                or "Press Release"
+            )
+
+            # Step C: 4-Gate Deduplication
+            decision, norm_sha, shingles, anchors = store.evaluate_duplication(
+                file_sha256=selected.file_sha256,
+                extracted_text=selected.extracted_text,
+                dedup_cfg=dedup_cfg,
+            )
+
+            # Gate 3 / 4A: Exact or Cross-Format Duplicate
+            if decision.kind == "EXACT_OR_FORMAT_DUP" and decision.matched_ticket_id:
+                rescued = 0
+                if (
+                    bool(dedup_cfg.get("rescue_new_photos_from_duplicates", True))
+                    and photos
+                    and decision.matched_status != "DELETED"
+                ):
+                    rescued = store.rescue_photos_into_story(
+                        decision.matched_ticket_id,
+                        photos,
+                        rescued_from=f"{outer_sender} ({selected_orig_name})",
+                    )
+                _record_email("SKIPPED_DUP", decision.matched_ticket_id)
+                store.log_activity(
+                    "SKIPPED_DUP",
+                    f"Skipped duplicate '{selected_orig_name}' ({decision.reason})",
+                    story_id=decision.matched_ticket_id,
+                )
+                log_event(
+                    "SKIPPED_DUP",
+                    f"'{selected_orig_name}' from {outer_sender} -> {decision.reason}",
+                    also_print=True,
+                )
+                return {
+                    "disposition": "SKIPPED_DUP",
+                    "story_id": decision.matched_ticket_id if decision.matched_status != "DELETED" else None,
+                    "matched_ticket_id": decision.matched_ticket_id,
+                    "rescued_photos": rescued,
+                    "reason": decision.reason,
+                }
+
+            # Gate 4B: Same Event, Different Angle -> create linked RELATED story
+            if decision.kind == "SAME_EVENT_DIFF_ANGLE" and decision.matched_ticket_id:
+                story_id, seq_num, day_date = store.allocate_ticket_id()
+                store.create_story(
+                    story_id=story_id,
+                    day_date=day_date,
+                    seq_num=seq_num,
+                    status="RELATED",
+                    related_to_id=decision.matched_ticket_id,
+                    source_type=source_type,
+                    sender=outer_sender,
+                    forwarded_from=forwarded_sender,
+                    subject=effective_subject,
+                    received_at=recv_ts,
+                    primary_filename=selected_orig_name,
+                    detected_language=selected.language,
+                    word_count=selected.word_count,
+                    email_body_note=clean_body_note if not body_used_as_pr else "",
+                    raw_text=selected.extracted_text,
+                    quarantine_reason=decision.reason,
+                    file_sha256=selected.file_sha256,
+                    norm_text_sha256=norm_sha,
+                    shingles=shingles,
+                    anchors=anchors,
+                )
+                _attach_files_to_story(store, story_id, docs, photos)
+                _record_email("SAME_EVENT_CHECK", story_id)
+                store.log_activity(
+                    "SAME_EVENT",
+                    f"Linked {story_id} ('{selected_orig_name}') to {decision.matched_ticket_id}: {decision.reason}",
+                    story_id=decision.matched_ticket_id,
+                )
+                log_event(
+                    "SAME_EVENT_PARK",
+                    f"Linked '{selected_orig_name}' ({story_id}) -> {decision.matched_ticket_id}",
+                    also_print=True,
+                )
+                return {
+                    "disposition": "SAME_EVENT_CHECK",
+                    "story_id": story_id,
+                    "related_to_id": decision.matched_ticket_id,
+                    "reason": decision.reason,
+                }
+
+            # UNIQUE PR: Queue for batch LLM editing
             story_id, seq_num, day_date = store.allocate_ticket_id()
+            note_min_words = int(intake_cfg.get("surface_email_body_notes_threshold_words", 8))
+            email_note = (
+                clean_body_note
+                if (not body_used_as_pr and count_words(clean_body_note) >= note_min_words)
+                else ""
+            )
             store.create_story(
                 story_id=story_id,
                 day_date=day_date,
                 seq_num=seq_num,
-                status="RELATED",
-                related_to_id=decision.matched_ticket_id,
+                status="QUEUED",
                 source_type=source_type,
                 sender=outer_sender,
                 forwarded_from=forwarded_sender,
@@ -490,74 +575,26 @@ def ingest_bundle(
                 primary_filename=selected_orig_name,
                 detected_language=selected.language,
                 word_count=selected.word_count,
-                email_body_note=clean_body_note if not body_used_as_pr else "",
+                email_body_note=email_note,
                 raw_text=selected.extracted_text,
-                quarantine_reason=decision.reason,
                 file_sha256=selected.file_sha256,
                 norm_text_sha256=norm_sha,
                 shingles=shingles,
                 anchors=anchors,
             )
             _attach_files_to_story(store, story_id, docs, photos)
-            _record_email("SAME_EVENT_CHECK", story_id)
+            _record_email("ACCEPTED", story_id)
             store.log_activity(
-                "SAME_EVENT",
-                f"Linked {story_id} ('{selected_orig_name}') to {decision.matched_ticket_id}: {decision.reason}",
-                story_id=decision.matched_ticket_id,
+                "QUEUED_PR",
+                f"{story_id} | {selected_orig_name} [{selected.language.upper()}, {selected.word_count}w, {len(photos)} photo(s)]",
+                story_id=story_id,
             )
             log_event(
-                "SAME_EVENT_PARK",
-                f"Linked '{selected_orig_name}' ({story_id}) -> {decision.matched_ticket_id}",
+                "QUEUED_PR",
+                f"{story_id} | {selected_orig_name} [{selected.language.upper()}, {selected.word_count}w, {len(photos)} photo(s)] | from {outer_sender}",
                 also_print=True,
             )
-            return {
-                "disposition": "SAME_EVENT_CHECK",
-                "story_id": story_id,
-                "related_to_id": decision.matched_ticket_id,
-                "reason": decision.reason,
-            }
-
-        # UNIQUE PR: Queue for batch LLM editing
-        story_id, seq_num, day_date = store.allocate_ticket_id()
-        note_min_words = int(intake_cfg.get("surface_email_body_notes_threshold_words", 8))
-        email_note = (
-            clean_body_note
-            if (not body_used_as_pr and count_words(clean_body_note) >= note_min_words)
-            else ""
-        )
-        store.create_story(
-            story_id=story_id,
-            day_date=day_date,
-            seq_num=seq_num,
-            status="QUEUED",
-            source_type=source_type,
-            sender=outer_sender,
-            forwarded_from=forwarded_sender,
-            subject=effective_subject,
-            received_at=recv_ts,
-            primary_filename=selected_orig_name,
-            detected_language=selected.language,
-            word_count=selected.word_count,
-            email_body_note=email_note,
-            raw_text=selected.extracted_text,
-            file_sha256=selected.file_sha256,
-            norm_text_sha256=norm_sha,
-            shingles=shingles,
-            anchors=anchors,
-        )
-        _attach_files_to_story(store, story_id, docs, photos)
-        _record_email("ACCEPTED", story_id)
-        store.log_activity(
-            "QUEUED_PR",
-            f"{story_id} | {selected_orig_name} [{selected.language.upper()}, {selected.word_count}w, {len(photos)} photo(s)]",
-            story_id=story_id,
-        )
-        log_event(
-            "QUEUED_PR",
-            f"{story_id} | {selected_orig_name} [{selected.language.upper()}, {selected.word_count}w, {len(photos)} photo(s)] | from {outer_sender}",
-            also_print=True,
-        )
-        return {"disposition": "ACCEPTED", "story_id": story_id}
+            return {"disposition": "ACCEPTED", "story_id": story_id}
 
 
 MAX_ZIP_FILES = 200
@@ -630,6 +667,10 @@ def ingest_uploaded_pr(
     doc_items: list[dict[str, Any]] = []
     bijoy_docs: list[dict[str, Any]] = []
     photo_items: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    skipped_photos = 0
+    # Do not reject manually selected photos solely for email-signature filename keywords
+    upload_photo_cfg = {**intake_cfg, "skip_attachment_name_keywords": []}
 
     for orig_name, payload in expanded_files:
         if not payload:
@@ -654,7 +695,7 @@ def ingest_uploaded_pr(
                 content_id="",
                 payload=payload,
                 html_body="",
-                intake_cfg=intake_cfg,
+                intake_cfg=upload_photo_cfg,
             )
             if ok:
                 photo_items.append(
@@ -667,6 +708,13 @@ def ingest_uploaded_pr(
                         "stem": _normalize_stem(orig_name),
                     }
                 )
+            else:
+                skipped_photos += 1
+
+    if skipped_photos > 0:
+        warnings.append(
+            f"{skipped_photos} image(s) skipped (below minimum size/dimensions or unreadable)."
+        )
 
     all_docs = doc_items + bijoy_docs
     distinct_stems = list(dict.fromkeys(d["stem"] for d in all_docs))
@@ -676,7 +724,7 @@ def ingest_uploaded_pr(
 
     if not should_batch:
         effective_docs = doc_items if doc_items else bijoy_docs
-        return ingest_bundle(
+        res = ingest_bundle(
             source_type="upload",
             outer_sender=clean_sender,
             subject=subject.strip(),
@@ -686,6 +734,9 @@ def ingest_uploaded_pr(
             config=config,
             store=store,
         )
+        if warnings:
+            res["warnings"] = warnings
+        return res
 
     # Batch mode: group docs by normalized stem and pair photos by exact/fuzzy stem match
     groups: dict[str, dict[str, list[dict[str, Any]]]] = {
@@ -696,6 +747,7 @@ def ingest_uploaded_pr(
     for d in bijoy_docs:
         groups[d["stem"]]["bijoy"].append(d)
 
+    unmatched_photos = 0
     for ph in photo_items:
         p_stem = ph["stem"]
         if p_stem in groups:
@@ -710,6 +762,17 @@ def ingest_uploaded_pr(
                 best_stem = g_stem
         if best_stem and best_ratio >= 0.80:
             groups[best_stem]["photos"].append(ph)
+        else:
+            unmatched_photos += 1
+
+    if unmatched_photos > 0:
+        warnings.append(
+            f"{unmatched_photos} photo(s) did not match any document filename stem and were not attached."
+        )
+    if raw_text.strip():
+        warnings.append(
+            "Pasted text was ignored in multi-PR batch mode (check 'Combine into one story' to include it)."
+        )
 
     results: list[dict[str, Any]] = []
     counts = {"accepted": 0, "skipped_dup": 0, "needs_check": 0, "same_event": 0}
@@ -741,7 +804,7 @@ def ingest_uploaded_pr(
         if first_story_id is None and res.get("story_id") and disp in ("ACCEPTED", "NEEDS_CHECK", "SAME_EVENT_CHECK"):
             first_story_id = res["story_id"]
 
-    return {
+    out: dict[str, Any] = {
         "batch": True,
         "disposition": "BATCH",
         "total_bundles": len(results),
@@ -749,6 +812,9 @@ def ingest_uploaded_pr(
         "story_id": first_story_id,
         "results": results,
     }
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -875,161 +941,187 @@ def poll_mailbox(
                 if hdr_payload is None:
                     continue
 
-                hdr_msg = email.message_from_bytes(hdr_payload, policy=email.policy.default)
-                msg_id = decode_mime_header(str(hdr_msg.get("Message-ID") or ""))
-                outer_sender = _extract_sender_from_header(hdr_msg)
-                subject = decode_mime_header(str(hdr_msg.get("Subject") or ""))
-                date_hdr = decode_mime_header(str(hdr_msg.get("Date") or "")) or now_iso()
+                msg_id = ""
+                outer_sender = ""
+                subject = ""
+                date_hdr = now_iso()
+                try:
+                    hdr_msg = email.message_from_bytes(hdr_payload, policy=email.policy.default)
+                    msg_id = decode_mime_header(str(hdr_msg.get("Message-ID") or ""))
+                    outer_sender = _extract_sender_from_header(hdr_msg)
+                    subject = decode_mime_header(str(hdr_msg.get("Subject") or ""))
+                    date_hdr = _parse_email_date_iso(decode_mime_header(str(hdr_msg.get("Date") or "")))
 
-                if store.is_email_seen(imap_key, msg_id, ignore_non_whitelist=True):
-                    store.record_seen_email(
-                        imap_key=imap_key,
-                        message_id=msg_id,
-                        sender=outer_sender or "unknown",
-                        forwarded_from=None,
-                        subject=subject,
-                        received_at=date_hdr,
-                        disposition="SKIPPED_DUP",
-                    )
-                    seen_keys.add(imap_key)
-                    continue
+                    if store.is_email_seen(imap_key, msg_id, ignore_non_whitelist=True):
+                        store.record_seen_email(
+                            imap_key=imap_key,
+                            message_id=msg_id,
+                            sender=outer_sender or "unknown",
+                            forwarded_from=None,
+                            subject=subject,
+                            received_at=date_hdr,
+                            disposition="SKIPPED_DUP",
+                        )
+                        seen_keys.add(imap_key)
+                        continue
 
-                if outer_sender not in allowed_senders:
-                    store.record_seen_email(
-                        imap_key=imap_key,
-                        message_id=msg_id,
-                        sender=outer_sender,
-                        forwarded_from=None,
-                        subject=subject,
-                        received_at=date_hdr,
-                        disposition="NON_WHITELIST",
-                    )
-                    seen_keys.add(imap_key)
-                    continue
-
-                blocked, block_reason = is_blacklisted(
-                    outer_sender=outer_sender,
-                    forwarded_sender=None,
-                    subject=subject,
-                    filtering_cfg=filt_cfg,
-                )
-                if blocked:
-                    store.record_seen_email(
-                        imap_key=imap_key,
-                        message_id=msg_id,
-                        sender=outer_sender,
-                        forwarded_from=None,
-                        subject=subject,
-                        received_at=date_hdr,
-                        disposition="BLOCKED",
-                    )
-                    log_event("MAIL_BLOCKED", f"{outer_sender} | {block_reason} | {subject}")
-                    continue
-
-                f_status, f_data = imap.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
-                full_payload = _first_fetch_payload(f_data) if f_status == "OK" else None
-                if full_payload is None:
-                    continue
-
-                full_msg = email.message_from_bytes(full_payload)
-                body_text, raw_html = extract_email_body(full_msg)
-
-                forwarded_sender: str | None = None
-                if bool(filt_cfg.get("inspect_forwarded_headers", True)) and body_text:
-                    fwd_match = FORWARDED_FROM_RE.search(body_text[:2500])
-                    if fwd_match:
-                        forwarded_sender = extract_email_addr(fwd_match.group(1)) or None
-
-                if forwarded_sender:
-                    blocked_inner, inner_reason = is_blacklisted(
-                        outer_sender=outer_sender,
-                        forwarded_sender=forwarded_sender,
-                        subject=subject,
-                        filtering_cfg=filt_cfg,
-                    )
-                    if blocked_inner:
+                    if outer_sender not in allowed_senders:
                         store.record_seen_email(
                             imap_key=imap_key,
                             message_id=msg_id,
                             sender=outer_sender,
-                            forwarded_from=forwarded_sender,
+                            forwarded_from=None,
+                            subject=subject,
+                            received_at=date_hdr,
+                            disposition="NON_WHITELIST",
+                        )
+                        seen_keys.add(imap_key)
+                        continue
+
+                    blocked, block_reason = is_blacklisted(
+                        outer_sender=outer_sender,
+                        forwarded_sender=None,
+                        subject=subject,
+                        filtering_cfg=filt_cfg,
+                    )
+                    if blocked:
+                        store.record_seen_email(
+                            imap_key=imap_key,
+                            message_id=msg_id,
+                            sender=outer_sender,
+                            forwarded_from=None,
                             subject=subject,
                             received_at=date_hdr,
                             disposition="BLOCKED",
                         )
-                        log_event("FWD_BLOCKED", f"Fwd from {forwarded_sender} | {inner_reason}")
+                        log_event("MAIL_BLOCKED", f"{outer_sender} | {block_reason} | {subject}")
                         continue
 
-                doc_items: list[dict[str, Any]] = []
-                bijoy_docs: list[dict[str, Any]] = []
-                photo_items: list[dict[str, Any]] = []
-
-                for part in full_msg.walk():
-                    if part.get_content_maintype() == "multipart":
-                        continue
-                    raw_fname = decode_mime_header(part.get_filename())
-                    ctype = part.get_content_type().lower()
-
-                    if not raw_fname and ctype in ("image/jpeg", "image/png", "image/webp"):
-                        ext_guess = ".jpg" if "jpeg" in ctype else f".{ctype.split('/')[1]}"
-                        raw_fname = f"inline_photo{ext_guess}"
-                    if not raw_fname:
+                    f_status, f_data = imap.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
+                    full_payload = _first_fetch_payload(f_data) if f_status == "OK" else None
+                    if full_payload is None:
                         continue
 
-                    clean_fname = safe_filename(raw_fname)
-                    ext = Path(clean_fname).suffix.lower()
-                    payload = part.get_payload(decode=True)
-                    if not payload:
-                        continue
+                    full_msg = email.message_from_bytes(full_payload)
+                    body_text, raw_html = extract_email_body(full_msg)
 
-                    if ext in doc_exts:
-                        item = {"filename": clean_fname, "bytes": payload, "mime_type": ctype or _guess_mime(clean_fname)}
-                        if any(kw in clean_fname.lower() for kw in ("bijoy", "sutonny")):
-                            bijoy_docs.append(item)
-                        else:
-                            doc_items.append(item)
-                    elif ext in img_exts:
-                        disp = (part.get("Content-Disposition") or "").lower()
-                        cid = part.get("Content-ID") or ""
-                        ok_photo, _, w, h = is_valid_press_photo(
-                            filename=clean_fname,
-                            content_disposition=disp,
-                            content_id=cid,
-                            payload=payload,
-                            html_body=raw_html,
-                            intake_cfg=intake_cfg,
+                    forwarded_sender: str | None = None
+                    if bool(filt_cfg.get("inspect_forwarded_headers", True)) and body_text:
+                        fwd_match = FORWARDED_FROM_RE.search(body_text[:2500])
+                        if fwd_match:
+                            forwarded_sender = extract_email_addr(fwd_match.group(1)) or None
+
+                    if forwarded_sender:
+                        blocked_inner, inner_reason = is_blacklisted(
+                            outer_sender=outer_sender,
+                            forwarded_sender=forwarded_sender,
+                            subject=subject,
+                            filtering_cfg=filt_cfg,
                         )
-                        if ok_photo:
-                            photo_items.append(
-                                {
-                                    "filename": clean_fname,
-                                    "bytes": payload,
-                                    "mime_type": ctype or _guess_mime(clean_fname, "image/jpeg"),
-                                    "width_px": w,
-                                    "height_px": h,
-                                }
+                        if blocked_inner:
+                            store.record_seen_email(
+                                imap_key=imap_key,
+                                message_id=msg_id,
+                                sender=outer_sender,
+                                forwarded_from=forwarded_sender,
+                                subject=subject,
+                                received_at=date_hdr,
+                                disposition="BLOCKED",
                             )
+                            log_event("FWD_BLOCKED", f"Fwd from {forwarded_sender} | {inner_reason}")
+                            continue
 
-                effective_docs = doc_items if doc_items else bijoy_docs
-                res = ingest_bundle(
-                    source_type="email",
-                    imap_key=imap_key,
-                    message_id=msg_id,
-                    outer_sender=outer_sender,
-                    forwarded_sender=forwarded_sender,
-                    subject=subject,
-                    received_at=date_hdr,
-                    body_text=body_text,
-                    doc_items=effective_docs,
-                    photo_items=photo_items,
-                    config=config,
-                    store=store,
-                )
-                disp_code = res["disposition"]
-                if disp_code == "ACCEPTED":
-                    accepted_count += 1
-                if move_folder and disp_code in ("ACCEPTED", "SKIPPED_DUP", "SAME_EVENT_CHECK", "NEEDS_CHECK"):
-                    uids_to_move.append(uid_bytes)
+                    doc_items: list[dict[str, Any]] = []
+                    bijoy_docs: list[dict[str, Any]] = []
+                    photo_items: list[dict[str, Any]] = []
+
+                    for part in full_msg.walk():
+                        if part.get_content_maintype() == "multipart":
+                            continue
+                        raw_fname = decode_mime_header(part.get_filename())
+                        ctype = part.get_content_type().lower()
+
+                        if not raw_fname and ctype in ("image/jpeg", "image/png", "image/webp"):
+                            ext_guess = ".jpg" if "jpeg" in ctype else f".{ctype.split('/')[1]}"
+                            raw_fname = f"inline_photo{ext_guess}"
+                        if not raw_fname:
+                            continue
+
+                        clean_fname = safe_filename(raw_fname)
+                        ext = Path(clean_fname).suffix.lower()
+                        payload = part.get_payload(decode=True)
+                        if not payload:
+                            continue
+
+                        if ext in doc_exts:
+                            item = {"filename": clean_fname, "bytes": payload, "mime_type": ctype or _guess_mime(clean_fname)}
+                            if any(kw in clean_fname.lower() for kw in ("bijoy", "sutonny")):
+                                bijoy_docs.append(item)
+                            else:
+                                doc_items.append(item)
+                        elif ext in img_exts:
+                            disp = (part.get("Content-Disposition") or "").lower()
+                            cid = part.get("Content-ID") or ""
+                            ok_photo, _, w, h = is_valid_press_photo(
+                                filename=clean_fname,
+                                content_disposition=disp,
+                                content_id=cid,
+                                payload=payload,
+                                html_body=raw_html,
+                                intake_cfg=intake_cfg,
+                            )
+                            if ok_photo:
+                                photo_items.append(
+                                    {
+                                        "filename": clean_fname,
+                                        "bytes": payload,
+                                        "mime_type": ctype or _guess_mime(clean_fname, "image/jpeg"),
+                                        "width_px": w,
+                                        "height_px": h,
+                                    }
+                                )
+
+                    effective_docs = doc_items if doc_items else bijoy_docs
+                    res = ingest_bundle(
+                        source_type="email",
+                        imap_key=imap_key,
+                        message_id=msg_id,
+                        outer_sender=outer_sender,
+                        forwarded_sender=forwarded_sender,
+                        subject=subject,
+                        received_at=date_hdr,
+                        body_text=body_text,
+                        doc_items=effective_docs,
+                        photo_items=photo_items,
+                        config=config,
+                        store=store,
+                    )
+                    disp_code = res["disposition"]
+                    if disp_code == "ACCEPTED":
+                        accepted_count += 1
+                    if move_folder and disp_code in ("ACCEPTED", "SKIPPED_DUP", "SAME_EVENT_CHECK", "NEEDS_CHECK"):
+                        uids_to_move.append(uid_bytes)
+                except (imaplib.IMAP4.abort, OSError):
+                    # Connection-level transport drop should abort the poll cleanly
+                    raise
+                except Exception as msg_exc:
+                    err_detail = f"UID {uid_str} ({subject[:60] or 'untitled'}): {type(msg_exc).__name__}: {msg_exc}"
+                    log_event("IMAP_MSG_ERR", err_detail, also_print=True)
+                    store.log_activity("IMAP_MSG_ERR", err_detail)
+                    try:
+                        store.record_seen_email(
+                            imap_key=imap_key,
+                            message_id=msg_id or None,
+                            sender=outer_sender or "unknown",
+                            forwarded_from=None,
+                            subject=subject,
+                            received_at=date_hdr,
+                            disposition="ERROR",
+                        )
+                        seen_keys.add(imap_key)
+                    except Exception:
+                        pass
+                    continue
 
         if move_folder and uids_to_move and not readonly:
             imap.create(f'"{move_folder}"')

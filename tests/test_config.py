@@ -18,7 +18,7 @@ from pipeline.config import (
     update_env_secrets,
     validate_and_normalize_config,
 )
-from pipeline.utils import use_workspace_root
+from pipeline.utils import PROJECT_ROOT, safe_filename, use_workspace_root
 
 
 class ConfigTests(unittest.TestCase):
@@ -26,6 +26,37 @@ class ConfigTests(unittest.TestCase):
         norm = validate_and_normalize_config(copy.deepcopy(DEFAULT_CONFIG))
         self.assertEqual(norm["batch_trigger"]["batch_trigger_count"], 5)
         self.assertEqual(norm["batch_trigger"]["max_wait_minutes"], 45.0)
+
+    def test_config_example_ssot_and_placeholder_stripping(self) -> None:
+        raw_example = json.loads((PROJECT_ROOT / "config.example.json").read_text(encoding="utf-8"))
+        norm_example = validate_and_normalize_config(raw_example)
+        self.assertEqual(norm_example["filtering"]["allowed_senders"], [])
+        self.assertEqual(norm_example["filtering"]["blocked_senders"], [])
+        self.assertEqual(norm_example["filtering"]["blocked_domains"], [])
+        self.assertEqual(norm_example, DEFAULT_CONFIG)
+
+    def test_env_roundtrip_with_quotes_backslashes_and_hashes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with use_workspace_root(root):
+                env_path = root / ".env"
+                tricky_pw = 'ab"c d#e\\f\'g'
+                update_env_secrets(
+                    {
+                        "IMAP_HOST": "imap.newsroom.org",
+                        "EMAIL_PASSWORD": tricky_pw,
+                        "DESK_PIN": "90#1\"2",
+                    },
+                    env_path,
+                )
+                sec = load_secrets(env_path)
+                self.assertEqual(sec.email_password, tricky_pw)
+                self.assertEqual(sec.desk_pin, '90#1"2')
+
+    def test_safe_filename_guards_windows_reserved_device_names(self) -> None:
+        self.assertTrue(safe_filename("CON.docx").startswith("_"))
+        self.assertTrue(safe_filename("nul").startswith("_"))
+        self.assertTrue(safe_filename("COM1.txt").startswith("_"))
 
     def test_rejects_unknown_keys_and_string_booleans(self) -> None:
         bad = copy.deepcopy(DEFAULT_CONFIG)

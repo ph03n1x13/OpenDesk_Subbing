@@ -565,7 +565,7 @@ def extract_and_select_primary(
 
     If ALL files in the email fail validation (e.g. Bijoy-only or scanned PDF),
     returns `SelectionOutcome(selected=None, rejected_reasons=[...])` so the whole
-    email + its photos can be moved safely into `workspace/needs_check/`.
+    email + its photos can be quarantined safely with `NEEDS_CHECK` status.
     """
     valid_candidates: list[CandidateDocument] = []
     rejected_reasons: list[tuple[str, str]] = []

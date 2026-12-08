@@ -174,6 +174,106 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(client.delete(f"/api/stories/{del_id}").status_code, 200)
             self.assertEqual(client.get(f"/api/stories/{del_id}").status_code, 404)
 
+    def test_security_host_csrf_imap_exfil_and_session_revocation(self) -> None:
+        with DeskHarness(desk_pin="654321") as h:
+            local = h.make_client(lan_mode=False)
+
+            # Localhost mode blocks DNS-rebinding Host headers
+            self.assertEqual(
+                local.get("/api/settings", headers={"Host": "evil.attacker.example"}).status_code,
+                403,
+            )
+            # Cross-origin / cross-site mutating API requests blocked
+            self.assertEqual(
+                local.post("/api/actions/flush", headers={"Origin": "https://evil.example"}).status_code,
+                403,
+            )
+            self.assertEqual(
+                local.post("/api/actions/flush", headers={"Sec-Fetch-Site": "cross-site"}).status_code,
+                403,
+            )
+
+            # test-imap refuses to send stored password to a different host/email/port
+            exfil = local.post(
+                "/api/settings/test-imap",
+                json={"imap_host": "attacker.example", "imap_port": 993, "email_address": "inbox@newsroom.org"},
+            )
+            self.assertEqual(exfil.status_code, 400)
+
+            # PUT /api/settings refuses to change IMAP_HOST while keeping stored EMAIL_PASSWORD
+            put_exfil = local.put(
+                "/api/settings",
+                json={"secrets": {"IMAP_HOST": "attacker.example"}},
+            )
+            self.assertEqual(put_exfil.status_code, 400)
+
+            # LAN mode session revocation on logout replay AND on PIN rotation
+            lan = h.make_client(lan_mode=True)
+            login = lan.post("/api/auth/login", json={"pin": "654321"})
+            self.assertEqual(login.status_code, 200)
+            saved_cookie = login.cookies.get("opendesk_session")
+            self.assertIsNotNone(saved_cookie)
+
+            # Logout revokes server-side session so replaying old cookie fails with 401
+            lan.post("/api/auth/logout")
+            lan.cookies.set("opendesk_session", saved_cookie)
+            self.assertEqual(lan.get("/api/stories").status_code, 401)
+
+            # Re-login, rotate PIN -> existing session immediately revoked
+            lan.cookies.clear()
+            self.assertEqual(lan.post("/api/auth/login", json={"pin": "654321"}).status_code, 200)
+            self.assertEqual(
+                lan.put("/api/settings", json={"secrets": {"DESK_PIN": "999888"}}).status_code,
+                200,
+            )
+            self.assertEqual(lan.get("/api/stories").status_code, 401)
+            self.assertEqual(lan.post("/api/auth/login", json={"pin": "999888"}).status_code, 200)
+            self.assertEqual(lan.get("/api/stories").status_code, 200)
+
+    def test_unicode_blob_filename_pasted_dash_pr_style_override_and_corrupt_config(self) -> None:
+        with DeskHarness() as h:
+            client = h.make_client(lan_mode=False)
+
+            # 1. Non-Latin-1 photo filename serves cleanly with RFC 5987 Content-Disposition & private cache
+            photo = make_png_bytes(600, 400)
+            pr_text = (
+                "Dhaka Bank Limited announced a Tk600 crore SME credit facility on Tuesday.\n"
+                "--\n"
+                "The second section after a dash divider confirms 40 per cent growth across 12 districts in Bangladesh."
+            )
+            up = client.post(
+                "/api/stories/upload",
+                data={"raw_text": pr_text, "subject": "ব্যাংক সংবাদ"},
+                files=[("files", ("ছবি “launch”.png", photo, "image/png"))],
+            )
+            self.assertEqual(up.status_code, 200)
+            body = up.json()
+            self.assertEqual(body["disposition"], "ACCEPTED")
+            self.assertGreaterEqual(body["story"]["word_count"], 25)
+            photo_att = [a for a in body["story"]["attachments"] if a["role"] == "photo"][0]
+
+            blob_resp = client.get(f"/api/blobs/{photo_att['sha256']}")
+            self.assertEqual(blob_resp.status_code, 200)
+            self.assertIn("filename*=UTF-8''", blob_resp.headers["content-disposition"])
+            self.assertTrue(blob_resp.headers["cache-control"].startswith("private,"))
+
+            # 2. Style guide save writes to state/style_guide.md (not repo root style_guide.md)
+            sg_put = client.put("/api/settings", json={"style_guide": "# Custom House Rules\n- Always use British English."})
+            self.assertEqual(sg_put.status_code, 200)
+            self.assertTrue((h.root / "state" / "style_guide.md").is_file())
+            self.assertFalse((h.root / "style_guide.md").is_file())
+            self.assertIn("override", sg_put.json()["diagnostics"]["style_guide_source"])
+
+            # 3. Booting with corrupt config.json still opens Settings & Status so user can repair it
+            (h.root / "config.json").write_text("{ corrupt json", encoding="utf-8")
+            broken_client = h.make_client(lan_mode=False)
+            st_resp = broken_client.get("/api/status")
+            self.assertEqual(st_resp.status_code, 200)
+            self.assertTrue(st_resp.json()["config_health"]["config_error"])
+            set_resp = broken_client.get("/api/settings")
+            self.assertEqual(set_resp.status_code, 200)
+            self.assertTrue(set_resp.json()["diagnostics"]["config_error"])
+
 
 if __name__ == "__main__":
     unittest.main()

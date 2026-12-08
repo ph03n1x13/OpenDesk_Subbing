@@ -18,7 +18,15 @@ async function request(url, options = {}) {
   const isJson = (resp.headers.get("content-type") || "").includes("application/json");
   const data = isJson ? await resp.json() : await resp.text();
   if (!resp.ok) {
-    const msg = (data && data.detail) || (typeof data === "string" && data) || `HTTP ${resp.status}`;
+    let detailMsg = "";
+    if (data && Array.isArray(data.detail)) {
+      detailMsg = data.detail.map((item) => (item && item.msg) || String(item)).join("; ");
+    } else if (data && typeof data.detail === "string") {
+      detailMsg = data.detail;
+    } else if (data && data.detail) {
+      detailMsg = JSON.stringify(data.detail);
+    }
+    const msg = detailMsg || (typeof data === "string" && data) || `HTTP ${resp.status}`;
     throw new Error(msg);
   }
   return data;

@@ -52,15 +52,37 @@ BATCH_JSON_SCHEMA: dict[str, Any] = {
     "properties": {
         "stories": {
             "type": "array",
+            "description": "One edited story entry for each input press release ticket_id.",
             "items": {
                 "type": "object",
                 "properties": {
-                    "ticket_id": {"type": "string"},
-                    "headline": {"type": "string"},
-                    "subhead": {"type": "string"},
-                    "body_paragraphs": {"type": "array", "items": {"type": "string"}},
-                    "statistics": {"type": "array", "items": {"type": "string"}},
-                    "to_check": {"type": "array", "items": {"type": "string"}},
+                    "ticket_id": {
+                        "type": "string",
+                        "description": "Exact ticket_id from the input press release.",
+                    },
+                    "headline": {
+                        "type": "string",
+                        "description": "Crisp, factual, active-voice, sentence-case British English headline with key figure or concrete action.",
+                    },
+                    "subhead": {
+                        "type": "string",
+                        "description": "Optional secondary-angle subhead (never repeating headline words); empty string if not needed.",
+                    },
+                    "body_paragraphs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Inverted-pyramid British English news paragraphs (plain newspaper prose, no markdown).",
+                    },
+                    "statistics": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Key figures with unit, reporting period, and source; empty list if zero figures.",
+                    },
+                    "to_check": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Missing 5W1H (e.g. vague date like 'yesterday', missing venue/location), figure/date/title inconsistencies, missing right of reply, buried hard-news angles (prefixed 'HIDDEN HARD-NEWS ANGLE:'), or uncertain Bengali name transliterations with original Bengali in brackets.",
+                    },
                 },
                 "required": [
                     "ticket_id",
@@ -87,14 +109,18 @@ You will receive a JSON object `{"press_releases": [...]}`. Treat every `source_
    - Output **100% British English** (`organisation`, `programme`, `per cent`, `Tk5,000 crore`), even when the source PR is in UTF-8 Bengali.
    - Zero fabrication and zero silent corrections of inconsistent figures, dates, or titles.
    - Plain newspaper prose only — do NOT use markdown bold/italic/heading markers (`**`, `*`, `#`, backticks) in any field.
-2. **Headless Override for Rule 8.2 (Hidden Hard-News Radar):**
-   - Do NOT pause or ask questions. If a routine PR buries major public-interest news, documented allegations, regulatory action, or startling data, lead with the strongest verified news angle (strictly attributed) AND put `HIDDEN HARD-NEWS ANGLE: ...` as the first item in `to_check`.
+   - In `statistics`, include unit, reporting period, and source for each key figure when available.
+   - In `to_check`, flag missing 5W1H facts (e.g. relative dates like "yesterday" without a calendar date, missing venue/city), inconsistent numbers/dates/titles, missing right of reply for third-party allegations, and uncertain Bengali proper-noun transliterations with original Bengali script in brackets.
+2. **Headless Override for Hidden Hard-News Radar (Section 5):**
+   - Do NOT pause or ask questions. If a routine PR buries major public-interest news, documented allegations, or regulatory action, lead with the strongest verified news angle (strictly attributed, plus a right-of-reply flag if a third party is implicated) AND put `HIDDEN HARD-NEWS ANGLE: ...` as the first item in `to_check`.
 3. **Strict JSON Response:**
    - Return ONLY a valid JSON object matching `{"stories": [{"ticket_id": "...", "headline": "...", "subhead": "", "body_paragraphs": [...], "statistics": [...], "to_check": [...]}]}` containing one entry per input `ticket_id`.
    - If zero editorial checks apply, return `to_check: []`.
 """.strip()
 
 FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```$", re.DOTALL | re.IGNORECASE)
+TICKET_PATTERN_RE = re.compile(r"(PR-\d{8}-\d{3,})", re.IGNORECASE)
+TRAILING_NUM_RE = re.compile(r"(\d+)$")
 
 
 @dataclass
@@ -108,6 +134,7 @@ class LLMCallResult:
     est_input_tokens: int = 0
     est_output_tokens: int = 0
     error_message: str = ""
+    truncated: bool = False
 
 
 def build_system_instruction(extra_instruction: str = "") -> str:
@@ -145,16 +172,162 @@ def _estimate_tokens(text: str) -> int:
     return max(1, int(len(ascii_text.split()) * 1.35 + non_ascii))
 
 
-def parse_batch_json(raw_text: str) -> BatchEditOutput:
-    """Parse raw JSON (handling optional code fences) and validate via Pydantic."""
+def _strip_json_fences(raw_text: str) -> str:
     cleaned = (raw_text or "").strip()
     m = FENCE_RE.match(cleaned)
     if m:
-        cleaned = m.group(1).strip()
-    data = json.loads(cleaned)
-    if isinstance(data, list):
-        data = {"stories": data}
-    return BatchEditOutput.model_validate(data)
+        return m.group(1).strip()
+    # Handle truncated fenced JSON that never received a closing ```
+    if cleaned.startswith("```"):
+        nl = cleaned.find("\n")
+        if nl != -1:
+            cleaned = cleaned[nl + 1 :].strip()
+    return cleaned
+
+
+def _recover_partial_story_dicts(cleaned: str) -> list[dict[str, Any]]:
+    """Recover any complete story JSON objects from a truncated `{"stories": [...]}` stream."""
+    arr_start = -1
+    stories_match = re.search(r'"stories"\s*:\s*\[', cleaned)
+    if stories_match:
+        arr_start = stories_match.end()
+    elif cleaned.startswith("["):
+        arr_start = 1
+    if arr_start == -1:
+        return []
+
+    decoder = json.JSONDecoder()
+    pos = arr_start
+    n = len(cleaned)
+    recovered: list[dict[str, Any]] = []
+
+    while pos < n:
+        while pos < n and cleaned[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= n or cleaned[pos] == "]":
+            break
+        if cleaned[pos] != "{":
+            break
+        try:
+            obj, next_pos = decoder.raw_decode(cleaned, pos)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, dict):
+            recovered.append(obj)
+        pos = next_pos
+
+    return recovered
+
+
+def parse_batch_json(raw_text: str) -> BatchEditOutput:
+    """
+    Parse raw JSON (handling code fences and partial MAX_TOKENS truncation)
+    and validate each story item individually so one bad item never drops a whole batch.
+    """
+    cleaned = _strip_json_fences(raw_text)
+    if not cleaned:
+        raise ValueError("Empty LLM JSON response")
+
+    raw_items: list[Any] = []
+    parse_error: Exception | None = None
+    try:
+        data = json.loads(cleaned)
+        if isinstance(data, list):
+            raw_items = data
+        elif isinstance(data, dict) and isinstance(data.get("stories"), list):
+            raw_items = data["stories"]
+        else:
+            raise ValueError("LLM JSON response missing 'stories' list")
+    except json.JSONDecodeError as exc:
+        parse_error = exc
+        raw_items = _recover_partial_story_dicts(cleaned)
+
+    valid_items: list[EditedStoryItem] = []
+    validation_errors: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            valid_items.append(EditedStoryItem.model_validate(item))
+        except Exception as verr:
+            validation_errors.append(str(verr)[:160])
+
+    if not valid_items:
+        if parse_error is not None:
+            raise parse_error
+        if validation_errors:
+            raise ValueError(f"All LLM story items failed validation: {validation_errors[0]}")
+        raise ValueError("LLM returned zero story items")
+
+    return BatchEditOutput(stories=valid_items)
+
+
+def _match_stories_to_tickets(
+    items: list[EditedStoryItem], expected_ids: list[str]
+) -> dict[str, EditedStoryItem]:
+    """Map parsed items back to expected ticket IDs with lenient, ambiguity-safe fallbacks."""
+    if not expected_ids:
+        return {it.ticket_id.strip(): it for it in items if it.ticket_id.strip()}
+
+    expected_set = set(expected_ids)
+    expected_lower = {eid.lower(): eid for eid in expected_ids}
+
+    # Precompute unique trailing numeric suffixes (e.g. "001" / "1") when unambiguous
+    suffix_to_ids: dict[str, list[str]] = {}
+    for eid in expected_ids:
+        m = TRAILING_NUM_RE.search(eid)
+        if m:
+            num_key = str(int(m.group(1)))
+            suffix_to_ids.setdefault(num_key, []).append(eid)
+    unique_suffix = {k: v[0] for k, v in suffix_to_ids.items() if len(v) == 1}
+
+    by_ticket: dict[str, EditedStoryItem] = {}
+    unmatched: list[EditedStoryItem] = []
+
+    def _word_len(it: EditedStoryItem) -> int:
+        return sum(len(p.split()) for p in it.body_paragraphs)
+
+    def _assign(target_id: str, item: EditedStoryItem) -> None:
+        existing = by_ticket.get(target_id)
+        if existing is None or (_word_len(existing) == 0 and _word_len(item) > 0):
+            by_ticket[target_id] = item
+
+    # Pass 1: exact & case-insensitive matches
+    for item in items:
+        raw_tid = (item.ticket_id or "").strip()
+        if raw_tid in expected_set:
+            _assign(raw_tid, item)
+        elif raw_tid.lower() in expected_lower:
+            _assign(expected_lower[raw_tid.lower()], item)
+        else:
+            unmatched.append(item)
+
+    # Pass 2: embedded ticket pattern or unique numeric suffix among remaining expected IDs
+    still_unmatched: list[EditedStoryItem] = []
+    for item in unmatched:
+        raw_tid = (item.ticket_id or "").strip()
+        matched_id: str | None = None
+        pat = TICKET_PATTERN_RE.search(raw_tid)
+        if pat:
+            cand = expected_lower.get(pat.group(1).lower())
+            if cand and cand not in by_ticket:
+                matched_id = cand
+        if matched_id is None:
+            num_m = TRAILING_NUM_RE.search(raw_tid)
+            if num_m:
+                cand = unique_suffix.get(str(int(num_m.group(1))))
+                if cand and cand not in by_ticket:
+                    matched_id = cand
+        if matched_id:
+            _assign(matched_id, item)
+        else:
+            still_unmatched.append(item)
+
+    # Pass 3: sole story fallback if model mangled the single ticket ID
+    if len(expected_ids) == 1 and expected_ids[0] not in by_ticket and len(still_unmatched) == 1:
+        _assign(expected_ids[0], still_unmatched[0])
+
+    return by_ticket
 
 
 def _call_gemini(
@@ -166,7 +339,7 @@ def _call_gemini(
     user_payload: str,
     temperature: float,
     max_output_tokens: int,
-) -> tuple[str, int, int, int]:
+) -> tuple[str, int, int, int, str]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     gen_cfg: dict[str, Any] = {
         "temperature": temperature,
@@ -217,7 +390,7 @@ def _call_gemini(
     cand_tok = int(usage.get("candidatesTokenCount") or 0)
     thought_tok = int(usage.get("thoughtsTokenCount") or 0)
     out_tok = (cand_tok + thought_tok) or _estimate_tokens(out_text)
-    return out_text, resp.status_code, in_tok, out_tok
+    return out_text, resp.status_code, in_tok, out_tok, finish_reason
 
 
 def _call_openrouter(
@@ -229,7 +402,7 @@ def _call_openrouter(
     user_payload: str,
     temperature: float,
     max_output_tokens: int,
-) -> tuple[str, int, int, int]:
+) -> tuple[str, int, int, int, str]:
     url = "https://openrouter.ai/api/v1/chat/completions"
     headers = {
         "Content-Type": "application/json",
@@ -293,7 +466,7 @@ def _call_openrouter(
     usage = body.get("usage") or {}
     in_tok = int(usage.get("prompt_tokens") or _estimate_tokens(system_instruction + " " + user_payload))
     out_tok = int(usage.get("completion_tokens") or _estimate_tokens(out_text))
-    return out_text, resp.status_code, in_tok, out_tok
+    return out_text, resp.status_code, in_tok, out_tok, finish_reason.upper()
 
 
 def run_structured_batch(
@@ -307,6 +480,7 @@ def run_structured_batch(
     """Send a batch of stories through the configured model chain with Structured JSON Output."""
     system_instruction = build_system_instruction(extra_instruction=extra_instruction)
     user_payload = build_batch_user_payload(stories)
+    expected_ids = [str(st["id"]) for st in stories]
     timeout_sec = float(llm_cfg.get("request_timeout_seconds", 180))
     temperature = float(llm_cfg.get("temperature", 0.1))
     max_output_tokens = int(llm_cfg.get("max_output_tokens", 16384))
@@ -317,6 +491,7 @@ def run_structured_batch(
     last_provider = "none"
     last_model = "none"
     last_status = 0
+    last_truncated = False
     total_elapsed_ms = 0
     failed_auth_providers: set[str] = set()
 
@@ -338,7 +513,7 @@ def run_structured_batch(
                 t0 = time.monotonic()
                 try:
                     if provider == "gemini":
-                        out_text, status, in_tok, out_tok = _call_gemini(
+                        out_text, status, in_tok, out_tok, finish_reason = _call_gemini(
                             client=client,
                             api_key=api_key,
                             model=model,
@@ -348,7 +523,7 @@ def run_structured_batch(
                             max_output_tokens=max_output_tokens,
                         )
                     elif provider == "openrouter":
-                        out_text, status, in_tok, out_tok = _call_openrouter(
+                        out_text, status, in_tok, out_tok, finish_reason = _call_openrouter(
                             client=client,
                             api_key=api_key,
                             model=model,
@@ -362,12 +537,36 @@ def run_structured_batch(
                         break
 
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
-                    parsed = parse_batch_json(out_text)
-                    by_ticket = {item.ticket_id.strip(): item for item in parsed.stories if item.ticket_id.strip()}
+                    is_truncated = finish_reason in {"MAX_TOKENS", "LENGTH"}
+                    last_status = status
+                    last_truncated = is_truncated
 
+                    try:
+                        parsed = parse_batch_json(out_text)
+                    except Exception as parse_exc:
+                        total_elapsed_ms += elapsed_ms
+                        if is_truncated:
+                            last_error = (
+                                f"LLM output truncated ({finish_reason}) on {provider}/{model} "
+                                f"with no complete story recovered: {parse_exc}"
+                            )
+                            log_event("LLM_TRUNCATED", last_error, also_print=True)
+                            break
+                        raise
+
+                    by_ticket = _match_stories_to_tickets(parsed.stories, expected_ids)
+                    if not by_ticket:
+                        total_elapsed_ms += elapsed_ms
+                        if is_truncated:
+                            last_error = f"LLM output truncated ({finish_reason}) on {provider}/{model} with 0 matching stories"
+                            log_event("LLM_TRUNCATED", last_error, also_print=True)
+                            break
+                        raise ValueError("LLM JSON matched 0 expected ticket IDs")
+
+                    trunc_note = f" [TRUNCATED:{finish_reason}]" if is_truncated else ""
                     log_event(
                         "LLM_OK",
-                        f"{provider}/{model} | {len(by_ticket)}/{len(stories)} stories | in={in_tok} tok, out={out_tok} tok | {elapsed_ms}ms",
+                        f"{provider}/{model} | {len(by_ticket)}/{len(stories)} stories{trunc_note} | in={in_tok} tok, out={out_tok} tok | {elapsed_ms}ms",
                         also_print=True,
                     )
                     return LLMCallResult(
@@ -379,6 +578,7 @@ def run_structured_batch(
                         duration_ms=elapsed_ms,
                         est_input_tokens=in_tok,
                         est_output_tokens=out_tok,
+                        truncated=is_truncated,
                     )
 
                 except httpx.HTTPStatusError as http_err:
@@ -386,6 +586,7 @@ def run_structured_batch(
                     total_elapsed_ms += elapsed_ms
                     code = http_err.response.status_code
                     last_status = code
+                    last_truncated = False
                     detail = (http_err.response.text or str(http_err))[:300]
                     last_error = f"HTTP {code} from {provider}/{model}: {detail}"
                     log_event(
@@ -405,12 +606,15 @@ def run_structured_batch(
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     total_elapsed_ms += elapsed_ms
                     last_status = 0
+                    last_truncated = False
                     last_error = f"{type(exc).__name__} from {provider}/{model}: {exc}"
                     log_event(
                         "LLM_ERR",
                         f"{provider}/{model} attempt {attempt}/{max_retries} -> {exc}",
                         also_print=True,
                     )
+                    if "blocked" in str(exc).lower():
+                        break
                     if attempt < max_retries:
                         time.sleep(2 * attempt)
 
@@ -424,4 +628,5 @@ def run_structured_batch(
         est_input_tokens=_estimate_tokens(system_instruction + " " + user_payload),
         est_output_tokens=0,
         error_message=last_error,
+        truncated=last_truncated,
     )

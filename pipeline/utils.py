@@ -51,7 +51,14 @@ class WorkspacePaths:
         return self.root / "config.json"
 
     @property
+    def state_style_guide_file(self) -> Path:
+        return self.state_dir / "style_guide.md"
+
+    @property
     def style_guide_file(self) -> Path:
+        override = self.state_style_guide_file
+        if override.is_file():
+            return override
         local = self.root / "style_guide.md"
         if local.is_file() or self.root == PROJECT_ROOT:
             return local
@@ -267,6 +274,11 @@ def log_event(stage: str, message: str, *, also_print: bool = False) -> None:
 # ---------------------------------------------------------------------------
 INVALID_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 MULTI_SPACE_RE = re.compile(r"[\s\-_]+")
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
+}
 
 
 def safe_filename(name: str, fallback: str = "attachment") -> str:
@@ -275,6 +287,9 @@ def safe_filename(name: str, fallback: str = "attachment") -> str:
     cleaned = re.sub(r"\s+", "_", cleaned)
     if not cleaned:
         return fallback
+    stem_check = cleaned.split(".", 1)[0].upper()
+    if stem_check in WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
     if len(cleaned) > 120:
         stem, dot, ext = cleaned.rpartition(".")
         if dot and len(ext) <= 10:

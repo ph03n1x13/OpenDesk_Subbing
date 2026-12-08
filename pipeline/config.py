@@ -94,6 +94,8 @@ class FilteringConfig(_StrictModel):
                 continue
             if not EMAIL_BASIC_RE.match(email):
                 raise ValueError(f"Invalid email address: {raw!r}")
+            if email.endswith("@example.com") or email.endswith(".example"):
+                continue
             if email not in out:
                 out.append(email)
         return out
@@ -108,6 +110,8 @@ class FilteringConfig(_StrictModel):
                 continue
             if " " in dom or "@" in dom or "." not in dom:
                 raise ValueError(f"Invalid domain: {raw!r}")
+            if dom == "example.com" or dom.endswith(".example"):
+                continue
             if dom not in out:
                 out.append(dom)
         return out
@@ -126,16 +130,16 @@ class FilteringConfig(_StrictModel):
 class IntakeConfig(_StrictModel):
     prioritise_english: StrictBool = True
     accept_email_body_when_no_doc_attached: StrictBool = True
-    surface_email_body_notes_threshold_words: StrictInt = Field(default=8, ge=1, le=500)
+    surface_email_body_notes_threshold_words: StrictInt = Field(default=8, ge=1, le=5000)
     doc_extensions: list[str] = Field(
         default_factory=lambda: [".docx", ".doc", ".pdf", ".txt", ".rtf", ".odt"]
     )
     image_extensions: list[str] = Field(
         default_factory=lambda: [".jpg", ".jpeg", ".png", ".webp"]
     )
-    min_image_size_kb: StrictInt = Field(default=15, ge=1, le=50000)
-    min_image_width_px: StrictInt = Field(default=250, ge=32, le=10000)
-    min_image_height_px: StrictInt = Field(default=250, ge=32, le=10000)
+    min_image_size_kb: StrictInt = Field(default=15, ge=0, le=50000)
+    min_image_width_px: StrictInt = Field(default=250, ge=1, le=10000)
+    min_image_height_px: StrictInt = Field(default=250, ge=1, le=10000)
     skip_attachment_name_keywords: list[str] = Field(
         default_factory=lambda: [
             "bijoy",
@@ -172,11 +176,11 @@ class IntakeConfig(_StrictModel):
 
 
 class DeduplicationConfig(_StrictModel):
-    shingle_size_words: StrictInt = Field(default=4, ge=2, le=10)
-    exact_or_format_dup_threshold: float = Field(default=0.85, ge=0.5, le=1.0)
-    same_event_anchor_threshold: float = Field(default=0.55, ge=0.2, le=1.0)
+    shingle_size_words: StrictInt = Field(default=4, ge=2, le=12)
+    exact_or_format_dup_threshold: float = Field(default=0.85, ge=0.1, le=1.0)
+    same_event_anchor_threshold: float = Field(default=0.55, ge=0.1, le=1.0)
     shingle_lookback_days: StrictInt = Field(default=30, ge=1, le=365)
-    same_event_lookback_days: StrictInt = Field(default=3, ge=1, le=60)
+    same_event_lookback_days: StrictInt = Field(default=3, ge=1, le=90)
     rescue_new_photos_from_duplicates: StrictBool = True
 
     @field_validator("exact_or_format_dup_threshold", "same_event_anchor_threshold", mode="before")
@@ -188,14 +192,14 @@ class DeduplicationConfig(_StrictModel):
 
 
 class BatchTriggerConfig(_StrictModel):
-    batch_trigger_count: StrictInt = Field(default=5, ge=1, le=100)
-    max_wait_minutes: float = Field(default=45, ge=0.0, le=1440.0)
+    batch_trigger_count: StrictInt = Field(default=5, ge=1, le=200)
+    max_wait_minutes: float = Field(default=45, ge=0.0, le=10080.0)
     daily_flush_times: list[str] = Field(default_factory=lambda: ["17:00", "21:30"])
-    max_prs_per_llm_call: StrictInt = Field(default=8, ge=1, le=30)
+    max_prs_per_llm_call: StrictInt = Field(default=8, ge=1, le=50)
     max_words_per_llm_call: StrictInt = Field(default=5500, ge=500, le=50000)
     solo_pr_word_threshold: StrictInt = Field(default=3000, ge=500, le=50000)
     max_words_single_pr: StrictInt = Field(default=15000, ge=500, le=100000)
-    cooldown_seconds_between_calls: float = Field(default=65, ge=0.0, le=600.0)
+    cooldown_seconds_between_calls: float = Field(default=65, ge=0.0, le=3600.0)
 
     @field_validator("max_wait_minutes", "cooldown_seconds_between_calls", mode="before")
     @classmethod
@@ -244,10 +248,10 @@ class ModelEntry(_StrictModel):
 
 
 class LLMProvidersConfig(_StrictModel):
-    request_timeout_seconds: float = Field(default=180, ge=5.0, le=600.0)
-    temperature: float = Field(default=0.1, ge=0.0, le=1.0)
+    request_timeout_seconds: float = Field(default=180, ge=5.0, le=900.0)
+    temperature: float = Field(default=0.1, ge=0.0, le=2.0)
     max_output_tokens: StrictInt = Field(default=16384, ge=512, le=65536)
-    max_retries_per_model: StrictInt = Field(default=2, ge=1, le=5)
+    max_retries_per_model: StrictInt = Field(default=2, ge=1, le=10)
     model_chain: list[ModelEntry] = Field(
         default_factory=lambda: [
             ModelEntry(provider="gemini", model="gemini-4-hydrogen"),
@@ -340,9 +344,23 @@ def _parse_env_value(raw_val: str) -> str:
     val = raw_val.strip()
     if not val:
         return ""
-    if val[0] in ('"', "'"):
-        quote = val[0]
-        end = val.find(quote, 1)
+    if val[0] == '"':
+        chars: list[str] = []
+        i = 1
+        n = len(val)
+        while i < n:
+            ch = val[i]
+            if ch == "\\" and i + 1 < n and val[i + 1] in ('"', "\\"):
+                chars.append(val[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                break
+            chars.append(ch)
+            i += 1
+        return "".join(chars)
+    if val[0] == "'":
+        end = val.find("'", 1)
         return val[1:end] if end != -1 else val[1:]
     return re.split(r"\s+#", val, maxsplit=1)[0].strip()
 
@@ -394,8 +412,8 @@ def load_secrets(env_path: Path | None = None) -> Secrets:
 
 def _format_env_line(key: str, value: str) -> str:
     clean = value.replace("\r", "").replace("\n", "")
-    if any(ch in clean for ch in (" ", "#", '"', "'")):
-        escaped = clean.replace('"', '\\"')
+    if any(ch in clean for ch in (" ", "\t", "#", '"', "'", "\\")):
+        escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
         return f'{key}="{escaped}"'
     return f"{key}={clean}"
 

@@ -83,7 +83,26 @@ class ExportDocxTests(unittest.TestCase):
                 self.assertTrue(any(n.endswith(".docx") for n in names))
                 self.assertTrue(any(n.endswith("_clean.txt") for n in names))
                 self.assertTrue(any(n.endswith("00_EMAIL_BODY_NOTE.txt") for n in names))
+                self.assertTrue(any(n.endswith("source/00_EMAIL_CONTEXT.txt") for n in names))
                 self.assertTrue(any(n.endswith("photos/signing.png") for n in names))
+
+    def test_stray_markdown_stripped_in_cms_text_and_rendered_in_docx(self) -> None:
+        story = self._story()
+        story["headline"] = "## **Apex Green Bank** signs *Tk5,000 crore* pact"
+        story["body_paragraphs"] = [
+            "DHAKA — **Apex Green Bank** signed a *landmark* `Tk5,000 crore` agreement on Wednesday, said a press release."
+        ]
+        clean = build_clean_cms_text(story)
+        self.assertNotIn("**", clean)
+        self.assertNotIn("##", clean)
+        self.assertNotIn("`", clean)
+        self.assertIn("Apex Green Bank signs Tk5,000 crore pact", clean)
+
+        doc = docx.Document(io.BytesIO(build_newsroom_docx_bytes(story)))
+        body_runs = doc.paragraphs[2].runs
+        self.assertTrue(any(r.text == "Apex Green Bank" and r.bold for r in body_runs))
+        self.assertTrue(any(r.text == "landmark" and r.italic for r in body_runs))
+        self.assertFalse(any("**" in r.text or "`" in r.text for r in body_runs))
 
 
 if __name__ == "__main__":

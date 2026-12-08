@@ -23,7 +23,9 @@ from .dedup import (
     normalize_for_shingles,
     shingle_containment,
 )
+from .extractor import detect_language
 from .utils import (
+    find_blob_path,
     get_paths,
     log_event,
     now_iso,
@@ -188,6 +190,19 @@ class DeskStore:
                     story_id        TEXT,
                     created_at      TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS deleted_fingerprints (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    story_id         TEXT NOT NULL,
+                    day_date         TEXT NOT NULL,
+                    file_sha256      TEXT,
+                    norm_text_sha256 TEXT,
+                    shingles_json    TEXT,
+                    deleted_at       TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_del_fp_file_sha ON deleted_fingerprints(file_sha256);
+                CREATE INDEX IF NOT EXISTS idx_del_fp_norm_sha ON deleted_fingerprints(norm_text_sha256);
+                CREATE INDEX IF NOT EXISTS idx_del_fp_day      ON deleted_fingerprints(day_date);
                 """
             )
 
@@ -344,12 +359,12 @@ class DeskStore:
         ).isoformat()
 
         with self._connect() as conn:
-            # Gate 3: Exact file hash or normalized text hash
+            # Gate 3: Exact file hash or normalized text hash (includes ARCHIVED & deleted tombstones)
             exact = conn.execute(
                 """
                 SELECT id, seq_num, status
                 FROM stories
-                WHERE status NOT IN ('NEEDS_CHECK', 'RELATED', 'ARCHIVED')
+                WHERE status NOT IN ('NEEDS_CHECK', 'RELATED')
                   AND (file_sha256 = ? OR norm_text_sha256 = ?)
                 ORDER BY created_at ASC
                 LIMIT 1
@@ -371,14 +386,39 @@ class DeskStore:
                     anchors,
                 )
 
-            # Gate 4A: 4-word shingle containment
-            best_shingle: tuple[float, sqlite3.Row | None] = (0.0, None)
+            exact_del = conn.execute(
+                """
+                SELECT story_id
+                FROM deleted_fingerprints
+                WHERE file_sha256 = ? OR norm_text_sha256 = ?
+                ORDER BY deleted_at ASC
+                LIMIT 1
+                """,
+                (file_sha256, norm_sha),
+            ).fetchone()
+            if exact_del:
+                return (
+                    DedupDecision(
+                        kind="EXACT_OR_FORMAT_DUP",
+                        matched_ticket_id=exact_del["story_id"],
+                        matched_seq_num=None,
+                        matched_status="DELETED",
+                        score=1.0,
+                        reason=f"Exact SHA-256 match with previously deleted {exact_del['story_id']}",
+                    ),
+                    norm_sha,
+                    shingles,
+                    anchors,
+                )
+
+            # Gate 4A: 4-word shingle containment (includes ARCHIVED & deleted tombstones)
+            best_shingle: tuple[float, dict[str, Any] | None] = (0.0, None)
             rows_4a = conn.execute(
                 """
                 SELECT id, seq_num, status, shingles_json
                 FROM stories
                 WHERE day_date >= ?
-                  AND status NOT IN ('NEEDS_CHECK', 'RELATED', 'ARCHIVED')
+                  AND status NOT IN ('NEEDS_CHECK', 'RELATED')
                   AND shingles_json IS NOT NULL
                 ORDER BY created_at ASC
                 """,
@@ -388,18 +428,35 @@ class DeskStore:
                 cand_shingles = _loads_list(row["shingles_json"])
                 score = shingle_containment(shingles, cand_shingles)
                 if score > best_shingle[0]:
-                    best_shingle = (score, row)
+                    best_shingle = (score, dict(row))
+
+            del_rows_4a = conn.execute(
+                """
+                SELECT story_id AS id, NULL AS seq_num, 'DELETED' AS status, shingles_json
+                FROM deleted_fingerprints
+                WHERE day_date >= ?
+                  AND shingles_json IS NOT NULL
+                ORDER BY deleted_at ASC
+                """,
+                (shingle_cutoff,),
+            ).fetchall()
+            for row in del_rows_4a:
+                cand_shingles = _loads_list(row["shingles_json"])
+                score = shingle_containment(shingles, cand_shingles)
+                if score > best_shingle[0]:
+                    best_shingle = (score, dict(row))
 
             if best_shingle[1] is not None and best_shingle[0] >= dup_thresh:
                 m = best_shingle[1]
+                suffix = " (previously deleted)" if m["status"] == "DELETED" else ""
                 return (
                     DedupDecision(
                         kind="EXACT_OR_FORMAT_DUP",
                         matched_ticket_id=m["id"],
-                        matched_seq_num=int(m["seq_num"]),
+                        matched_seq_num=int(m["seq_num"]) if m["seq_num"] is not None else None,
                         matched_status=m["status"],
                         score=round(best_shingle[0], 4),
-                        reason=f"{best_shingle[0]:.0%} {k}-word shingle containment match with {m['id']}",
+                        reason=f"{best_shingle[0]:.0%} {k}-word shingle containment match with {m['id']}{suffix}",
                     ),
                     norm_sha,
                     shingles,
@@ -561,6 +618,13 @@ class DeskStore:
         rescued_from: str = "",
     ) -> int:
         """Save unseen photos from a cross-format duplicate directly onto `target_story_id`."""
+        with self._connect() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM stories WHERE id = ?", (target_story_id,)
+            ).fetchone()
+        if not exists:
+            return 0
+
         rescued = 0
         for photo in candidate_photos:
             data: bytes = photo["bytes"]
@@ -638,9 +702,12 @@ class DeskStore:
 
         q = (search or "").strip()
         if q:
-            like = f"%{q}%"
+            escaped_q = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like = f"%{escaped_q}%"
             clauses.append(
-                "(s.headline LIKE ? OR s.subject LIKE ? OR s.sender LIKE ? OR s.raw_text LIKE ? OR s.id LIKE ?)"
+                "(s.headline LIKE ? ESCAPE '\\' OR s.subject LIKE ? ESCAPE '\\' "
+                "OR s.sender LIKE ? ESCAPE '\\' OR s.raw_text LIKE ? ESCAPE '\\' "
+                "OR s.id LIKE ? ESCAPE '\\')"
             )
             params.extend([like, like, like, like, like])
 
@@ -680,7 +747,7 @@ class DeskStore:
             checked = set(_loads_list(r["checked_flags_json"]))
             real_flags = [
                 f for f in flags
-                if not str(f).strip().lower().startswith("none:")
+                if str(f).strip() and not str(f).strip().lower().startswith("none:")
             ]
             unchecked = sum(1 for idx, f in enumerate(flags) if idx not in checked and f in real_flags)
             results.append(
@@ -783,11 +850,26 @@ class DeskStore:
         flags: list[str],
         provider: str,
         model: str,
-    ) -> None:
+        expected_status: str | None = "QUEUED",
+        expected_updated_at: str | None = None,
+        force_overwrite: bool = False,
+    ) -> bool:
+        """Persist LLM output. Guards against overwriting editor-modified or non-queued stories unless `force_overwrite=True`."""
         ts = now_iso()
+        where_clauses = ["id = ?"]
+        where_params: list[Any] = [story_id]
+        if not force_overwrite:
+            where_clauses.append("editor_edited = 0")
+            if expected_status is not None:
+                where_clauses.append("status = ?")
+                where_params.append(expected_status)
+            if expected_updated_at is not None:
+                where_clauses.append("updated_at = ?")
+                where_params.append(expected_updated_at)
+
         with self._connect() as conn:
-            conn.execute(
-                """
+            cur = conn.execute(
+                f"""
                 UPDATE stories
                 SET status = 'READY',
                     headline = ?,
@@ -802,7 +884,7 @@ class DeskStore:
                     llm_model = ?,
                     edited_at = ?,
                     updated_at = ?
-                WHERE id = ?
+                WHERE {' AND '.join(where_clauses)}
                 """,
                 (
                     headline.strip(),
@@ -814,9 +896,10 @@ class DeskStore:
                     model,
                     ts,
                     ts,
-                    story_id,
+                    *where_params,
                 ),
             )
+            return cur.rowcount > 0
 
     def update_story_manual(
         self,
@@ -861,10 +944,22 @@ class DeskStore:
             params.append(json.dumps(sorted({int(i) for i in checked_flags if int(i) >= 0})))
         if raw_text is not None:
             clean_raw = raw_text.strip()
+            norm_tokens = normalize_for_shingles(clean_raw)
+            norm_sha = sha256_text(" ".join(norm_tokens)) if norm_tokens else None
+            shingles = compute_shingles(clean_raw) if clean_raw else None
+            anchors = extract_event_anchors(clean_raw) if clean_raw else None
             sets.append("raw_text = ?")
             params.append(clean_raw)
             sets.append("word_count = ?")
             params.append(len(clean_raw.split()))
+            sets.append("detected_language = ?")
+            params.append(detect_language(clean_raw) if clean_raw else "unknown")
+            sets.append("norm_text_sha256 = ?")
+            params.append(norm_sha)
+            sets.append("shingles_json = ?")
+            params.append(json.dumps(shingles) if shingles is not None else None)
+            sets.append("anchors_json = ?")
+            params.append(json.dumps(anchors, ensure_ascii=False) if anchors is not None else None)
         if copy_changed:
             sets.append("editor_edited = 1")
         if status is not None:
@@ -910,9 +1005,63 @@ class DeskStore:
             )
 
     def delete_story(self, story_id: str) -> bool:
+        orphan_shas: list[str] = []
         with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT day_date, status, file_sha256, norm_text_sha256, shingles_json
+                FROM stories
+                WHERE id = ?
+                """,
+                (story_id,),
+            ).fetchone()
+            if row is None:
+                return False
+
+            att_shas = [
+                r["sha256"]
+                for r in conn.execute(
+                    "SELECT DISTINCT sha256 FROM story_attachments WHERE story_id = ?",
+                    (story_id,),
+                ).fetchall()
+            ]
+
+            if row["status"] not in ("NEEDS_CHECK", "RELATED") and (
+                row["file_sha256"] or row["norm_text_sha256"] or row["shingles_json"]
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO deleted_fingerprints
+                        (story_id, day_date, file_sha256, norm_text_sha256, shingles_json, deleted_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        story_id,
+                        row["day_date"],
+                        row["file_sha256"],
+                        row["norm_text_sha256"],
+                        row["shingles_json"],
+                        now_iso(),
+                    ),
+                )
+
             cur = conn.execute("DELETE FROM stories WHERE id = ?", (story_id,))
             deleted = cur.rowcount > 0
+
+            if deleted and att_shas:
+                for sha in att_shas:
+                    still_ref = conn.execute(
+                        "SELECT 1 FROM story_attachments WHERE sha256 = ? LIMIT 1",
+                        (sha,),
+                    ).fetchone()
+                    if still_ref is None:
+                        orphan_shas.append(sha)
+
+        for sha in orphan_shas:
+            blob_path = find_blob_path(sha)
+            if blob_path is not None:
+                blob_path.unlink(missing_ok=True)
+
         if deleted:
             self.log_activity("STORY_DELETED", f"Deleted {story_id}", story_id=story_id)
         return deleted

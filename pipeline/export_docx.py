@@ -26,6 +26,8 @@ LATIN_FONT = "Times New Roman"
 BANGLA_FONT = "Nirmala UI"
 
 BANGLA_SPAN_RE = re.compile(r"([\u0980-\u09FF\u0964\u0965\u200c\u200d]+)")
+INLINE_TOKEN_RE = re.compile(r"(\*\*[^*\n]+\*\*|\*(?!\s)[^*\n]+(?<!\s)\*|`[^`\n]+`)")
+HEADING_MD_PREFIX_RE = re.compile(r"^\s*#{1,6}\s*")
 DATELINE_RE = re.compile(r"^([A-Z][A-Z\s'.]{1,30}?\s*(?:—|–|--)\s+)(.+)$", re.DOTALL)
 
 COLOR_SUBHEAD = RGBColor(0x37, 0x41, 0x51)
@@ -39,11 +41,38 @@ CAUTION_BOX_TITLE = (
 )
 
 
+def strip_inline_markdown(text: str) -> str:
+    """Remove stray markdown heading prefixes and `**bold**` / `*italic*` / `` `code` `` markers."""
+    cleaned = HEADING_MD_PREFIX_RE.sub("", text or "").strip()
+    while True:
+        parts: list[str] = []
+        for token in INLINE_TOKEN_RE.split(cleaned):
+            if not token:
+                continue
+            if token.startswith("**") and token.endswith("**") and len(token) > 4:
+                parts.append(token[2:-2])
+            elif token.startswith("*") and token.endswith("*") and len(token) > 2:
+                parts.append(token[1:-1])
+            elif token.startswith("`") and token.endswith("`") and len(token) > 2:
+                parts.append(token[1:-1])
+            else:
+                parts.append(token)
+        next_cleaned = "".join(parts).strip()
+        if next_cleaned == cleaned:
+            return next_cleaned
+        cleaned = next_cleaned
+
+
 def build_clean_cms_text(story: dict[str, Any]) -> str:
     """Return pure publishable Headline (+ optional Subhead) + Body paragraphs for CMS paste."""
-    headline = (story.get("headline") or story.get("subject") or "Untitled Story").strip()
-    subhead = (story.get("subhead") or "").strip()
-    paragraphs = [p.strip() for p in (story.get("body_paragraphs") or []) if p and p.strip()]
+    headline = strip_inline_markdown(story.get("headline") or story.get("subject") or "Untitled Story")
+    subhead = strip_inline_markdown(story.get("subhead") or "")
+    paragraphs = [
+        strip_inline_markdown(p)
+        for p in (story.get("body_paragraphs") or [])
+        if p and p.strip()
+    ]
+    paragraphs = [p for p in paragraphs if p]
 
     header_lines = [headline]
     if subhead:
@@ -103,6 +132,40 @@ def _append_script_aware_runs(
             italic=italic,
             color_rgb=color_rgb,
         )
+
+
+def _append_formatted_runs(
+    paragraph: docx.text.paragraph.Paragraph,
+    text: str,
+    size_pt: float,
+    *,
+    bold: bool = False,
+    italic: bool = False,
+    color_rgb: RGBColor | None = None,
+) -> None:
+    """Render stray inline markdown (`**bold**`, `*italic*`, `` `code` ``) cleanly into Word runs."""
+    cleaned = HEADING_MD_PREFIX_RE.sub("", text or "")
+    if not cleaned:
+        return
+    for token in INLINE_TOKEN_RE.split(cleaned):
+        if not token:
+            continue
+        if token.startswith("**") and token.endswith("**") and len(token) > 4:
+            _append_script_aware_runs(
+                paragraph, token[2:-2], size_pt, bold=True, italic=italic, color_rgb=color_rgb
+            )
+        elif token.startswith("*") and token.endswith("*") and len(token) > 2:
+            _append_script_aware_runs(
+                paragraph, token[1:-1], size_pt, bold=bold, italic=True, color_rgb=color_rgb
+            )
+        elif token.startswith("`") and token.endswith("`") and len(token) > 2:
+            _append_script_aware_runs(
+                paragraph, token[1:-1], size_pt, bold=bold, italic=italic, color_rgb=color_rgb
+            )
+        else:
+            _append_script_aware_runs(
+                paragraph, token, size_pt, bold=bold, italic=italic, color_rgb=color_rgb
+            )
 
 
 def _style_callout_cell(
@@ -228,11 +291,11 @@ def build_newsroom_docx_bytes(
             space_after_pt=8.0,
         )
 
-    headline = (story.get("headline") or story.get("subject") or "Untitled Story").strip()
-    subhead = (story.get("subhead") or "").strip()
+    headline = strip_inline_markdown(story.get("headline") or story.get("subject") or "Untitled Story")
+    subhead = strip_inline_markdown(story.get("subhead") or "")
     paragraphs = [p.strip() for p in (story.get("body_paragraphs") or []) if p and p.strip()]
-    statistics = [s.strip() for s in (story.get("statistics") or []) if s and s.strip()]
-    flags = [f.strip() for f in (story.get("flags") or []) if f and f.strip()]
+    statistics = [strip_inline_markdown(s) for s in (story.get("statistics") or []) if s and s.strip()]
+    flags = [strip_inline_markdown(f) for f in (story.get("flags") or []) if f and f.strip()]
 
     h_para = doc.add_paragraph()
     h_para.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -255,12 +318,13 @@ def build_newsroom_docx_bytes(
         p.paragraph_format.space_after = Pt(7.5)
         p.paragraph_format.line_spacing = 1.25
         if idx == 0:
-            dm = DATELINE_RE.match(para_text)
+            clean_lead = HEADING_MD_PREFIX_RE.sub("", para_text).strip()
+            dm = DATELINE_RE.match(clean_lead)
             if dm:
-                _append_script_aware_runs(p, dm.group(1), 12.0, bold=True)
-                _append_script_aware_runs(p, dm.group(2), 12.0)
+                _append_script_aware_runs(p, strip_inline_markdown(dm.group(1)), 12.0, bold=True)
+                _append_formatted_runs(p, dm.group(2), 12.0)
                 continue
-        _append_script_aware_runs(p, para_text, 12.0)
+        _append_formatted_runs(p, para_text, 12.0)
 
     if statistics:
         _add_editorial_box(
@@ -291,19 +355,58 @@ def build_newsroom_docx_bytes(
     return buf.getvalue()
 
 
+def _build_email_context_text(
+    story: dict[str, Any], attachments: list[dict[str, Any]]
+) -> str:
+    """Build a human-readable traceability manifest for exported story bundles."""
+    lines = [
+        f"Ticket ID       : {story.get('id', '')}",
+        f"Status          : {story.get('status', '')}",
+        f"Source Type     : {story.get('source_type', 'email')}",
+        f"Sender          : {story.get('sender', '')}",
+    ]
+    if story.get("forwarded_from"):
+        lines.append(f"Forwarded From  : {story['forwarded_from']}")
+    lines.extend(
+        [
+            f"Subject         : {story.get('subject', '')}",
+            f"Received At     : {story.get('received_at', '')}",
+            f"Primary File    : {story.get('primary_filename') or '(email body / pasted text)'}",
+            f"Language / Words: {(story.get('detected_language') or 'unknown').upper()} ({story.get('word_count', 0)} words)",
+        ]
+    )
+    if story.get("llm_model"):
+        lines.append(f"Edited By Model : {story.get('llm_provider', '')}/{story.get('llm_model', '')}")
+    if attachments:
+        lines.append("Attachments     :")
+        for att in attachments:
+            rescued = f" [rescued from {att['rescued_from']}]" if att.get("rescued_from") else ""
+            lines.append(f"  - [{att.get('role', 'file')}] {att.get('original_filename', '')}{rescued}")
+    note = (story.get("email_body_note") or "").strip()
+    if note:
+        lines.extend(["", "--- Email Note ---", note])
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def build_story_zip_bytes(
     story: dict[str, Any],
     attachments: list[dict[str, Any]],
     related_stories: list[dict[str, Any]] | None = None,
 ) -> bytes:
-    """Bundle `.docx`, `_clean.txt`, photos, source files, and optional email note into a ZIP."""
-    slug = safe_slug(story.get("headline") or story.get("subject") or story["id"], max_len=55)
+    """Bundle `.docx`, `_clean.txt`, context manifest, photos, source files, and optional email note into a ZIP."""
+    story_id = str(story.get("id") or "story")
+    slug = safe_slug(
+        story.get("headline") or story.get("subject") or story_id,
+        max_len=55,
+        fallback=story_id,
+    )
     seq_prefix = f"{int(story.get('seq_num', 0)):03d}_{slug}"
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(f"{seq_prefix}/{slug}.docx", build_newsroom_docx_bytes(story, related_stories))
         zf.writestr(f"{seq_prefix}/{slug}_clean.txt", build_clean_cms_text(story))
+        zf.writestr(f"{seq_prefix}/source/00_EMAIL_CONTEXT.txt", _build_email_context_text(story, attachments))
 
         note = (story.get("email_body_note") or "").strip()
         if note:
