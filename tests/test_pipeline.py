@@ -406,6 +406,80 @@ class OpenDeskSubbingPipelineTests(unittest.TestCase):
         self.assertTrue(blocked1)
         self.assertIn("domain", reason1.lower())
 
+    def test_08_config_example_matches_default_config_ssot(self) -> None:
+        """Ensure `config.example.json` and `DEFAULT_CONFIG` never drift out of sync."""
+        from pipeline.config_loader import validate_and_normalize_config
+        from pipeline.utils import CONFIG_EXAMPLE_FILE
+
+        example_raw = json.loads(CONFIG_EXAMPLE_FILE.read_text(encoding="utf-8"))
+        normalized_example = validate_and_normalize_config(example_raw)
+        normalized_default = validate_and_normalize_config(DEFAULT_CONFIG)
+        self.assertEqual(normalized_example, normalized_default)
+
+    def test_09_custom_x_and_y_in_config_json_override_defaults(self) -> None:
+        """Verify custom `batch_trigger_count` (X=2) and `max_wait_minutes` (Y=0.5 / Y=3) take effect."""
+        from pipeline.config_loader import ConfigManager
+
+        custom_cfg_path = self.root / "custom_config.json"
+        custom_data = json.loads(json.dumps(DEFAULT_CONFIG))
+        custom_data["batch_trigger"]["batch_trigger_count"] = 2
+        custom_data["batch_trigger"]["max_wait_minutes"] = 0.5
+        custom_data["batch_trigger"]["daily_flush_times"] = []
+        custom_cfg_path.write_text(json.dumps(custom_data), encoding="utf-8")
+
+        mgr = ConfigManager(custom_cfg_path)
+        loaded = mgr.get_config(strict=True)
+        self.assertEqual(loaded["batch_trigger"]["batch_trigger_count"], 2)
+        self.assertEqual(loaded["batch_trigger"]["max_wait_minutes"], 0.5)
+
+        now_iso_str = datetime.datetime.now().isoformat(timespec="seconds")
+        two_prs = [{"ticket_id": "PR-1", "queued_at": now_iso_str}, {"ticket_id": "PR-2", "queued_at": now_iso_str}]
+        triggered, reason = evaluate_batch_trigger(two_prs, loaded["batch_trigger"])
+        self.assertTrue(triggered)
+        self.assertIn("2 >= 2", reason)
+
+    def test_10_fail_closed_on_missing_malformed_unknown_keys_and_string_booleans(self) -> None:
+        """Verify OWASP fail-closed config validation on typos, trailing commas, and string booleans."""
+        from pipeline.config_loader import ConfigError, ConfigManager, validate_and_normalize_config
+
+        # 1. Missing `config.json` fails closed
+        missing_mgr = ConfigManager(self.root / "nonexistent_config.json")
+        with self.assertRaises(ConfigError):
+            missing_mgr.get_config(strict=True)
+
+        # 2. Trailing comma / malformed JSON fails closed with line/col detail
+        bad_json_path = self.root / "bad_syntax.json"
+        bad_json_path.write_text('{"batch_trigger": {"batch_trigger_count": 2,}}', encoding="utf-8")
+        with self.assertRaises(ConfigError):
+            ConfigManager(bad_json_path).get_config(strict=True)
+
+        # 3. Unknown/misspelled key (`wait_minutes` instead of `max_wait_minutes`) fails closed
+        with self.assertRaises(ConfigError):
+            validate_and_normalize_config({"batch_trigger": {"wait_minutes": 3}})
+
+        # 4. String `"false"` for boolean fails closed (never coerces to True!)
+        with self.assertRaises(ConfigError):
+            validate_and_normalize_config({"mailbox": {"leave_untouched_in_inbox": "false"}})
+
+        # 5. Boolean `true` passed for integer `batch_trigger_count` fails closed
+        with self.assertRaises(ConfigError):
+            validate_and_normalize_config({"batch_trigger": {"batch_trigger_count": True}})
+
+        # 6. Hot-reload (`strict=False`) keeps last good config ONLY after valid initial load
+        hot_path = self.root / "hot_config.json"
+        hot_path.write_text(
+            json.dumps({"batch_trigger": {"batch_trigger_count": 3, "max_wait_minutes": 10}}),
+            encoding="utf-8",
+        )
+        hot_mgr = ConfigManager(hot_path)
+        valid_cfg = hot_mgr.get_config(strict=True)
+        self.assertEqual(valid_cfg["batch_trigger"]["batch_trigger_count"], 3)
+
+        # Simulate broken mid-edit save on disk during `--daemon` run
+        hot_path.write_text("{broken json...", encoding="utf-8")
+        fallback_cfg = hot_mgr.get_config(strict=False)
+        self.assertEqual(fallback_cfg["batch_trigger"]["batch_trigger_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

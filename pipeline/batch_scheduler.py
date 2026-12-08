@@ -104,18 +104,18 @@ def evaluate_batch_trigger(
     if force_flush:
         return True, f"Manual --flush-now requested ({count} PR(s) waiting)"
 
-    trigger_x = int(batch_cfg.get("batch_trigger_count", 5))
+    trigger_x = int(batch_cfg["batch_trigger_count"])
     if count >= trigger_x:
         return True, f"Queue reached batch_trigger_count ({count} >= {trigger_x})"
 
-    max_wait_min = float(batch_cfg.get("max_wait_minutes", 45))
+    max_wait_min = float(batch_cfg["max_wait_minutes"])
     oldest_iso = ready_prs[0]["queued_at"]
     oldest_dt = datetime.datetime.fromisoformat(oldest_iso)
     waited_min = (datetime.datetime.now() - oldest_dt).total_seconds() / 60.0
     if waited_min >= max_wait_min:
         return (
             True,
-            f"Oldest PR ({ready_prs[0]['ticket_id']}) waited {waited_min:.1f}m >= {max_wait_min:.0f}m timeout",
+            f"Oldest PR ({ready_prs[0]['ticket_id']}) waited {waited_min:.1f}m >= {max_wait_min:g}m timeout",
         )
 
     matched_slot = _check_daily_flush_slot(batch_cfg.get("daily_flush_times", []))
@@ -125,7 +125,7 @@ def evaluate_batch_trigger(
     return (
         False,
         f"Waiting for batch trigger: {count}/{trigger_x} PR(s) queued "
-        f"(oldest waited {waited_min:.1f}m / {max_wait_min:.0f}m)",
+        f"(oldest waited {waited_min:.1f}m / {max_wait_min:g}m)",
     )
 
 

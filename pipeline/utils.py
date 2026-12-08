@@ -63,6 +63,32 @@ def ensure_workspace_Skeleton() -> None:
         UPLOADED_TO_CMS_DIR,
     ):
         folder.mkdir(parents=True, exist_ok=True)
+    # Apply owner-only directory permissions (0700) to private runtime state & logs on POSIX
+    if os.name != "nt":
+        for private_dir in (STATE_DIR, LOGS_DIR):
+            try:
+                private_dir.chmod(0o700)
+            except OSError:
+                pass
+
+
+def harden_private_file_permissions(*paths: Path) -> None:
+    """Restrict sensitive files (e.g. `.env`, `config.json`) to owner read/write (`0600`) on POSIX."""
+    if os.name == "nt":
+        return
+    for p in paths:
+        if p.is_file():
+            try:
+                p.chmod(0o600)
+            except OSError:
+                pass
+
+
+def is_file_group_or_world_accessible(path: Path) -> bool:
+    """Return True on POSIX if `path` exposes any group or world permission bits (`mode & 0o077`)."""
+    if os.name == "nt" or not path.is_file():
+        return False
+    return bool(path.stat().st_mode & 0o077)
 
 
 # ---------------------------------------------------------------------------
