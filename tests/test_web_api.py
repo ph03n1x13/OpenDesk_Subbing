@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import unittest
+import zipfile
 
 from tests.harness import DeskHarness, make_docx_bytes, make_png_bytes
 
@@ -119,6 +121,58 @@ class WebApiTests(unittest.TestCase):
             # Logout clears cookie -> 401 again
             client.post("/api/auth/logout")
             self.assertEqual(client.get("/api/stories").status_code, 401)
+
+    def test_zip_batch_upload_splits_stories_pairs_photos_and_deletes(self) -> None:
+        with DeskHarness() as h:
+            client = h.make_client(lan_mode=False)
+
+            doc_a = make_docx_bytes(
+                [
+                    "DHAKA: Robi Axiata launched a Tk450 crore rural 4G tower expansion programme across northern districts on Monday."
+                ]
+            )
+            doc_bn = make_docx_bytes(
+                [
+                    "ঢাকা: আইইইই বাংলাদেশ শাখা আজ ঢাকায় বার্ষিক প্রকৌশল সম্মেলন আয়োজন করেছে বলে এক সংবাদ বিজ্ঞপ্তিতে জানানো হয়েছে।"
+                ]
+            )
+            doc_bijoy = make_docx_bytes(
+                ["†`‡ki A_©‰bwZK Dbœq‡b †K›`ªxq e¨vsK bZzb cÖKí Pvjy K‡i‡Q Ges e¨emvqxiv †mB cÖK‡í †hvM w`‡q‡Qb|"]
+            )
+            photo_robi = make_png_bytes(600, 400, color=(40, 90, 140))
+            photo_ieee = make_png_bytes(600, 400, color=(140, 70, 50))
+
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w") as zf:
+                zf.writestr("PRs/Robi.docx", doc_a)
+                zf.writestr("PRs/Robi.png", photo_robi)
+                zf.writestr("PRs/Robi_Copy.docx", doc_a)  # Exact duplicate
+                zf.writestr("PRs/PR_IEEE_TAK.docx", doc_bn)
+                zf.writestr("PRs/PR_IEE_TAK.png", photo_ieee)  # Fuzzy stem match
+                zf.writestr("PRs/NCC_Bijoy.docx", doc_bijoy)
+                zf.writestr("__MACOSX/._Robi.docx", b"junk")
+
+            resp = client.post(
+                "/api/stories/upload",
+                files=[("files", ("PRs.zip", zbuf.getvalue(), "application/zip"))],
+            )
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertTrue(body["batch"])
+            self.assertEqual(body["accepted"], 2)
+            self.assertEqual(body["skipped_dup"], 1)
+            self.assertEqual(body["needs_check"], 1)
+
+            inbox = client.get("/api/stories?view=inbox").json()["items"]
+            self.assertEqual(len(inbox), 3)
+            by_file = {s["primary_filename"]: s for s in inbox}
+            self.assertEqual(by_file["Robi.docx"]["photo_count"], 1)
+            self.assertEqual(by_file["PR_IEEE_TAK.docx"]["photo_count"], 1)
+
+            # Delete one story cleanly
+            del_id = by_file["Robi.docx"]["id"]
+            self.assertEqual(client.delete(f"/api/stories/{del_id}").status_code, 200)
+            self.assertEqual(client.get(f"/api/stories/{del_id}").status_code, 404)
 
 
 if __name__ == "__main__":

@@ -50,15 +50,15 @@ export function buildCmsTextFromFields(headline, subhead, bodyText) {
 export function renderEmptyWorkspace(container, status, { onOpenSettings, onOpenUpload }) {
   container.replaceChildren();
   const health = (status && status.config_health) || {};
-  const needsSetup = !health.imap_configured || !health.llm_configured;
+  const llmReady = Boolean(health.llm_configured);
 
   const block = el("div", { className: "empty-block" });
-  if (needsSetup) {
+  if (!llmReady) {
     block.append(
       el("h2", { textContent: "Finish desk setup" }),
       el("p", {
         textContent:
-          "Connect your newsroom IMAP inbox and a Gemini or OpenRouter API key in Settings, or upload a press release directly to test editing.",
+          "Add a Gemini or OpenRouter API key in Settings to start editing press releases, or connect your newsroom email inbox for automatic fetching.",
       })
     );
     const list = el("div", { className: "setup-checklist" });
@@ -66,21 +66,17 @@ export function renderEmptyWorkspace(container, status, { onOpenSettings, onOpen
       el(
         "div",
         { className: "setup-check-row" },
-        el("span", { className: `dot ${health.imap_configured ? "dot-ok" : "dot-warn"}` }),
-        el("span", {
-          textContent: health.imap_configured
-            ? "IMAP mailbox connected"
-            : "IMAP credentials not configured yet",
-        })
+        el("span", { className: "dot dot-warn" }),
+        el("span", { textContent: "Gemini or OpenRouter API key missing" })
       ),
       el(
         "div",
         { className: "setup-check-row" },
-        el("span", { className: `dot ${health.llm_configured ? "dot-ok" : "dot-warn"}` }),
+        el("span", { className: `dot ${health.imap_configured ? "dot-ok" : "dot-idle"}` }),
         el("span", {
-          textContent: health.llm_configured
-            ? "LLM API key configured"
-            : "Gemini or OpenRouter API key missing",
+          textContent: health.imap_configured
+            ? "Email inbox (IMAP) connected"
+            : "Email inbox (optional — configure in Settings for auto-fetch)",
         })
       )
     );
@@ -95,15 +91,16 @@ export function renderEmptyWorkspace(container, status, { onOpenSettings, onOpen
     );
   } else {
     block.append(
-      el("h2", { textContent: "Select a story" }),
+      el("h2", { textContent: "Desk ready" }),
       el("p", {
         textContent:
-          "Choose a press release from the left queue to review, compare against the original source, and copy clean British English copy into your CMS.",
+          "Drop a .zip archive, press release documents (.docx, .doc, .pdf), or paste raw copy to start editing. Connect an email inbox in Settings anytime for automatic polling.",
       }),
       el(
         "div",
         { className: "empty-actions" },
-        el("button", { className: "btn btn-secondary", type: "button", textContent: "Upload PR", onClick: onOpenUpload })
+        el("button", { className: "btn btn-primary", type: "button", textContent: "Upload PR", onClick: onOpenUpload }),
+        el("button", { className: "btn btn-secondary", type: "button", textContent: "Open Settings", onClick: onOpenSettings })
       )
     );
   }
@@ -299,11 +296,42 @@ export function renderStoryWorkspace(container, story, callbacks) {
       textContent: ".zip",
     });
 
+    let confirmDelete = false;
+    const delBtn = el("button", {
+      className: "btn btn-ghost",
+      type: "button",
+      textContent: "Delete",
+      onClick: async () => {
+        if (!confirmDelete) {
+          confirmDelete = true;
+          delBtn.textContent = "Confirm delete?";
+          delBtn.classList.add("meta-caution");
+          setTimeout(() => {
+            if (confirmDelete) {
+              confirmDelete = false;
+              delBtn.textContent = "Delete";
+              delBtn.classList.remove("meta-caution");
+            }
+          }, 3500);
+          return;
+        }
+        delBtn.disabled = true;
+        try {
+          await api.deleteStory(story.id);
+          onToast(`Deleted ${story.id}.`);
+          onRefreshAll();
+        } catch (err) {
+          onToast(err.message);
+          delBtn.disabled = false;
+        }
+      },
+    });
+
     const actionBar = el(
       "div",
       { className: "story-action-bar" },
       leftMeta,
-      el("div", { className: "action-bar-right" }, copyBtn, pubBtn, reeditBtn, docxLink, zipLink)
+      el("div", { className: "action-bar-right" }, copyBtn, pubBtn, reeditBtn, docxLink, zipLink, delBtn)
     );
     container.append(actionBar);
 

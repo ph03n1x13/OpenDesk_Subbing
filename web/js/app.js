@@ -44,6 +44,7 @@ const dom = {
   uploadDialog: document.getElementById("upload-dialog"),
   uploadForm: document.getElementById("upload-form"),
   uploadFiles: document.getElementById("upload-files"),
+  uploadSingleStory: document.getElementById("upload-single-story"),
   uploadSubject: document.getElementById("upload-subject"),
   uploadSender: document.getElementById("upload-sender"),
   uploadText: document.getElementById("upload-text"),
@@ -365,12 +366,20 @@ dom.uploadForm.addEventListener("submit", async (e) => {
   fd.append("subject", dom.uploadSubject.value.trim());
   fd.append("sender", dom.uploadSender.value.trim());
   fd.append("raw_text", dom.uploadText.value);
+  fd.append("single_story", dom.uploadSingleStory.checked ? "true" : "false");
 
   dom.uploadSubmit.disabled = true;
   try {
     const res = await api.uploadPr(fd);
     dom.uploadDialog.close();
-    if (res.disposition === "SKIPPED_DUP") {
+    if (res.batch) {
+      const parts = [];
+      if (res.accepted) parts.push(`${res.accepted} queued`);
+      if (res.needs_check) parts.push(`${res.needs_check} need check`);
+      if (res.skipped_dup) parts.push(`${res.skipped_dup} duplicate${res.skipped_dup > 1 ? "s" : ""}`);
+      if (res.same_event) parts.push(`${res.same_event} related`);
+      showToast(`Imported: ${parts.join(" · ") || `${res.total_bundles} processed`}.`);
+    } else if (res.disposition === "SKIPPED_DUP") {
       showToast(`Duplicate skipped (${res.reason || "already in desk"}).`);
     } else if (res.disposition === "SAME_EVENT_CHECK") {
       showToast(`Linked as related PR to ${res.related_to_id}.`);

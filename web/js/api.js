@@ -56,6 +56,10 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ instruction }),
     }),
+  deleteStory: (id) =>
+    request(`/api/stories/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
   uploadPr: (formData) =>
     request("/api/stories/upload", {
       method: "POST",

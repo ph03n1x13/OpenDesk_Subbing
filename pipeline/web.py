@@ -355,6 +355,12 @@ def create_app(
         updated["clean_cms_text"] = build_clean_cms_text(updated)
         return updated
 
+    @app.delete("/api/stories/{story_id}")
+    def api_delete_story(story_id: str) -> dict[str, Any]:
+        if not store.delete_story(story_id):
+            raise HTTPException(status_code=404, detail="Story not found.")
+        return {"ok": True, "deleted_id": story_id}
+
     @app.post("/api/stories/{story_id}/reedit")
     def api_reedit_story(story_id: str, payload: ReeditPayload) -> dict[str, Any]:
         def _do_reedit() -> dict[str, Any]:
@@ -382,6 +388,7 @@ def create_app(
         raw_text: str = Form(default=""),
         subject: str = Form(default=""),
         sender: str = Form(default="manual-upload@desk.local"),
+        single_story: bool = Form(default=False),
     ) -> dict[str, Any]:
         file_tuples: list[tuple[str, bytes]] = []
         for uf in files:
@@ -397,6 +404,7 @@ def create_app(
             raw_text=raw_text,
             subject=subject,
             sender=sender,
+            single_story=single_story,
             config=cfg,
             store=store,
         )

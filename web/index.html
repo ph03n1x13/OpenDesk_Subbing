@@ -131,9 +131,14 @@
       </div>
 
       <div class="field-group">
-        <label class="field-label" for="upload-files">Documents &amp; Photos (.docx, .pdf, .doc, .txt, .jpg, .png)</label>
-        <input id="upload-files" type="file" multiple accept=".docx,.doc,.pdf,.txt,.rtf,.odt,.jpg,.jpeg,.png,.webp" class="file-input">
+        <label class="field-label" for="upload-files">Documents, Photos, or .zip archive (.docx, .doc, .pdf, .txt, .jpg, .png, .zip)</label>
+        <input id="upload-files" type="file" multiple accept=".docx,.doc,.pdf,.txt,.rtf,.odt,.jpg,.jpeg,.png,.webp,.zip" class="file-input">
       </div>
+
+      <label class="checkbox-row">
+        <input id="upload-single-story" type="checkbox">
+        <span>Combine all selected files into one story (leave unchecked to auto-split multiple PRs / .zip)</span>
+      </label>
 
       <div class="field-row">
         <div class="field-group">

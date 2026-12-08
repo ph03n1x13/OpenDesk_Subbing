@@ -909,6 +909,14 @@ class DeskStore:
                 (reason, now_iso(), story_id),
             )
 
+    def delete_story(self, story_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM stories WHERE id = ?", (story_id,))
+            deleted = cur.rowcount > 0
+        if deleted:
+            self.log_activity("STORY_DELETED", f"Deleted {story_id}", story_id=story_id)
+        return deleted
+
     # ---------------- Telemetry & Activity ----------------
     def record_llm_batch(
         self,

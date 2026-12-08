@@ -17,18 +17,21 @@ pipeline/intake.py — Unified IMAP Poller & Manual Upload Ingestion
 from __future__ import annotations
 
 import datetime
+import difflib
 import email
 from email.header import decode_header, make_header
 from email.message import Message
 import email.policy
 import email.utils
 import imaplib
+import io
 import mimetypes
 from pathlib import Path
 import re
 import ssl
 import tempfile
 from typing import Any
+import zipfile
 
 try:
     import pymupdf
@@ -393,6 +396,10 @@ def ingest_bundle(
                 log_event("SKIP_EMPTY", f"No PR document or usable body from {outer_sender} | {subject}")
                 return {"disposition": "NO_CONTENT", "story_id": None}
 
+            fallback_subj = (
+                subject.strip()
+                or (Path(docs[0]["filename"]).stem.replace("_", " ").strip() if docs else "Untitled PR")
+            )
             reason_lines = [
                 f"{Path(fname).name.split('_', 1)[-1] if '_' in fname else fname}: {rsn}"
                 for fname, rsn in outcome.rejected_reasons
@@ -411,7 +418,7 @@ def ingest_bundle(
                 source_type=source_type,
                 sender=outer_sender,
                 forwarded_from=forwarded_sender,
-                subject=subject or "(Untitled PR)",
+                subject=fallback_subj,
                 received_at=recv_ts,
                 primary_filename=docs[0]["filename"] if docs else None,
                 detected_language="unknown",
@@ -423,8 +430,14 @@ def ingest_bundle(
             _attach_files_to_story(store, story_id, docs, photos)
             _record_email("NEEDS_CHECK", story_id)
             store.log_activity("NEEDS_CHECK", f"{story_id} quarantined: {quarantine_reason}", story_id=story_id)
-            log_event("NEEDS_CHECK", f"Quarantined '{subject}' -> {story_id} ({quarantine_reason})", also_print=True)
+            log_event("NEEDS_CHECK", f"Quarantined '{fallback_subj}' -> {story_id} ({quarantine_reason})", also_print=True)
             return {"disposition": "NEEDS_CHECK", "story_id": story_id, "reason": quarantine_reason}
+
+        effective_subject = (
+            subject.strip()
+            or Path(selected_orig_name).stem.replace("_", " ").strip()
+            or "Press Release"
+        )
 
         # Step C: 4-Gate Deduplication
         decision, norm_sha, shingles, anchors = store.evaluate_duplication(
@@ -472,7 +485,7 @@ def ingest_bundle(
                 source_type=source_type,
                 sender=outer_sender,
                 forwarded_from=forwarded_sender,
-                subject=subject or selected_orig_name,
+                subject=effective_subject,
                 received_at=recv_ts,
                 primary_filename=selected_orig_name,
                 detected_language=selected.language,
@@ -520,7 +533,7 @@ def ingest_bundle(
             source_type=source_type,
             sender=outer_sender,
             forwarded_from=forwarded_sender,
-            subject=subject or selected_orig_name,
+            subject=effective_subject,
             received_at=recv_ts,
             primary_filename=selected_orig_name,
             detected_language=selected.language,
@@ -547,31 +560,89 @@ def ingest_bundle(
         return {"disposition": "ACCEPTED", "story_id": story_id}
 
 
+MAX_ZIP_FILES = 200
+MAX_ZIP_BYTES = 100 * 1024 * 1024
+_LANG_SUFFIX_RE = re.compile(r"_(?:en|eng|english|bn|bangla|bengali)$")
+
+
+def _normalize_stem(filename: str) -> str:
+    stem = Path(filename).stem.strip().lower()
+    stem = re.sub(r"[\s\-_]+", "_", stem).strip("_")
+    stem = _LANG_SUFFIX_RE.sub("", stem).strip("_")
+    return stem or "pr"
+
+
+def _expand_uploaded_files(files: list[tuple[str, bytes]]) -> tuple[list[tuple[str, bytes]], bool]:
+    """Unpack any `.zip` uploads safely (skipping `__MACOSX` and hidden AppleDouble files)."""
+    expanded: list[tuple[str, bytes]] = []
+    saw_zip = False
+    total_bytes = 0
+
+    for orig_name, payload in files:
+        if not payload:
+            continue
+        if Path(orig_name).suffix.lower() == ".zip":
+            saw_zip = True
+            try:
+                with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+                    for info in sorted(zf.infolist(), key=lambda x: x.filename):
+                        if info.is_dir():
+                            continue
+                        parts = Path(info.filename).parts
+                        if any(p == "__MACOSX" or p.startswith("._") or p.startswith(".") for p in parts):
+                            continue
+                        if len(expanded) >= MAX_ZIP_FILES:
+                            break
+                        if info.file_size > MAX_ZIP_BYTES or (total_bytes + info.file_size) > MAX_ZIP_BYTES:
+                            continue
+                        data = zf.read(info.filename)
+                        if data:
+                            total_bytes += len(data)
+                            expanded.append((Path(info.filename).name, data))
+            except zipfile.BadZipFile:
+                continue
+        else:
+            expanded.append((orig_name, payload))
+    return expanded, saw_zip
+
+
 def ingest_uploaded_pr(
     *,
     files: list[tuple[str, bytes]],
     raw_text: str = "",
     subject: str = "",
     sender: str = "manual-upload@desk.local",
+    single_story: bool = False,
     config: dict[str, Any],
     store: DeskStore,
 ) -> dict[str, Any]:
-    """Ingest a manually uploaded PR (files and/or pasted text) from the Web UI."""
+    """
+    Ingest manually uploaded PR(s) (files, `.zip` archive, and/or pasted text).
+    Automatically splits `.zip` or multi-document uploads into separate stories by
+    matching each document with its press photo(s) via filename stem unless
+    `single_story=True`.
+    """
     intake_cfg = config["intake_and_conversion"]
     doc_exts = set(intake_cfg.get("doc_extensions", []))
     img_exts = set(intake_cfg.get("image_extensions", []))
 
+    expanded_files, saw_zip = _expand_uploaded_files(files)
     doc_items: list[dict[str, Any]] = []
     bijoy_docs: list[dict[str, Any]] = []
     photo_items: list[dict[str, Any]] = []
 
-    for orig_name, payload in files:
+    for orig_name, payload in expanded_files:
         if not payload:
             continue
         clean_name = safe_filename(orig_name)
         ext = Path(clean_name).suffix.lower()
         if ext in doc_exts:
-            item = {"filename": clean_name, "bytes": payload, "mime_type": _guess_mime(clean_name)}
+            item = {
+                "filename": clean_name,
+                "bytes": payload,
+                "mime_type": _guess_mime(clean_name),
+                "stem": _normalize_stem(orig_name),
+            }
             if any(kw in clean_name.lower() for kw in ("bijoy", "sutonny")):
                 bijoy_docs.append(item)
             else:
@@ -593,23 +664,91 @@ def ingest_uploaded_pr(
                         "mime_type": _guess_mime(clean_name, "image/jpeg"),
                         "width_px": w,
                         "height_px": h,
+                        "stem": _normalize_stem(orig_name),
                     }
                 )
 
-    effective_docs = doc_items if doc_items else bijoy_docs
-    inferred_subject = subject.strip() or (
-        Path(effective_docs[0]["filename"]).stem if effective_docs else "Manual Press Release"
-    )
-    return ingest_bundle(
-        source_type="upload",
-        outer_sender=sender.strip() or "manual-upload@desk.local",
-        subject=inferred_subject,
-        body_text=raw_text or "",
-        doc_items=effective_docs,
-        photo_items=photo_items,
-        config=config,
-        store=store,
-    )
+    all_docs = doc_items + bijoy_docs
+    distinct_stems = list(dict.fromkeys(d["stem"] for d in all_docs))
+    should_batch = (not single_story) and (saw_zip or len(distinct_stems) > 1) and len(all_docs) > 1
+
+    clean_sender = sender.strip() or "manual-upload@desk.local"
+
+    if not should_batch:
+        effective_docs = doc_items if doc_items else bijoy_docs
+        return ingest_bundle(
+            source_type="upload",
+            outer_sender=clean_sender,
+            subject=subject.strip(),
+            body_text=raw_text or "",
+            doc_items=effective_docs,
+            photo_items=photo_items,
+            config=config,
+            store=store,
+        )
+
+    # Batch mode: group docs by normalized stem and pair photos by exact/fuzzy stem match
+    groups: dict[str, dict[str, list[dict[str, Any]]]] = {
+        st: {"docs": [], "bijoy": [], "photos": []} for st in distinct_stems
+    }
+    for d in doc_items:
+        groups[d["stem"]]["docs"].append(d)
+    for d in bijoy_docs:
+        groups[d["stem"]]["bijoy"].append(d)
+
+    for ph in photo_items:
+        p_stem = ph["stem"]
+        if p_stem in groups:
+            groups[p_stem]["photos"].append(ph)
+            continue
+        best_stem = ""
+        best_ratio = 0.0
+        for g_stem in distinct_stems:
+            ratio = difflib.SequenceMatcher(None, p_stem, g_stem).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_stem = g_stem
+        if best_stem and best_ratio >= 0.80:
+            groups[best_stem]["photos"].append(ph)
+
+    results: list[dict[str, Any]] = []
+    counts = {"accepted": 0, "skipped_dup": 0, "needs_check": 0, "same_event": 0}
+    first_story_id: str | None = None
+
+    for st in distinct_stems:
+        grp = groups[st]
+        eff_docs = grp["docs"] if grp["docs"] else grp["bijoy"]
+        res = ingest_bundle(
+            source_type="upload",
+            outer_sender=clean_sender,
+            subject="",
+            body_text="",
+            doc_items=eff_docs,
+            photo_items=grp["photos"],
+            config=config,
+            store=store,
+        )
+        results.append(res)
+        disp = res.get("disposition", "")
+        if disp == "ACCEPTED":
+            counts["accepted"] += 1
+        elif disp == "SKIPPED_DUP":
+            counts["skipped_dup"] += 1
+        elif disp == "NEEDS_CHECK":
+            counts["needs_check"] += 1
+        elif disp == "SAME_EVENT_CHECK":
+            counts["same_event"] += 1
+        if first_story_id is None and res.get("story_id") and disp in ("ACCEPTED", "NEEDS_CHECK", "SAME_EVENT_CHECK"):
+            first_story_id = res["story_id"]
+
+    return {
+        "batch": True,
+        "disposition": "BATCH",
+        "total_bundles": len(results),
+        **counts,
+        "story_id": first_story_id,
+        "results": results,
+    }
 
 
 # ---------------------------------------------------------------------------
