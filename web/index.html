@@ -4,6 +4,43 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>OpenDesk — Newsroom Subbing Desk</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=Noto+Sans+Bengali:wght@400;500;600&display=swap">
+  <script>
+    (function () {
+      try {
+        var darkSchemes = { ink: 1, slate: 1 };
+        var validSchemes = { paper: 1, broadsheet: 1, nordic: 1, ink: 1, slate: 1, contrast: 1 };
+        var validDensities = { compact: 1, comfortable: 1, spacious: 1 };
+        var trackingMap = { tight: "-0.012em", normal: "0em", relaxed: "0.015em", wide: "0.03em" };
+        var measureMap = { narrow: "60ch", editorial: "70ch", wide: "84ch", full: "100%" };
+        var raw = localStorage.getItem("opendesk_appearance_v1");
+        var cfg = raw ? JSON.parse(raw) : null;
+        var scheme = cfg && validSchemes[cfg.scheme]
+          ? cfg.scheme
+          : (localStorage.getItem("opendesk_theme") === "dark" ? "ink" : "paper");
+        var root = document.documentElement;
+        root.dataset.scheme = scheme;
+        root.dataset.theme = darkSchemes[scheme] ? "dark" : "light";
+        if (cfg && validDensities[cfg.density]) root.dataset.density = cfg.density;
+        if (cfg && Number.isFinite(Number(cfg.copySize))) {
+          var sz = Math.min(22, Math.max(14, Math.round(Number(cfg.copySize))));
+          root.style.setProperty("--copy-size", sz + "px");
+        }
+        if (cfg && Number.isFinite(Number(cfg.lineHeight))) {
+          var lh = Math.min(2.15, Math.max(1.45, Number(cfg.lineHeight)));
+          root.style.setProperty("--copy-leading", lh.toFixed(2));
+        }
+        if (cfg && trackingMap[cfg.letterSpacing]) {
+          root.style.setProperty("--copy-tracking", trackingMap[cfg.letterSpacing]);
+        }
+        if (cfg && measureMap[cfg.measure]) {
+          root.style.setProperty("--copy-measure", measureMap[cfg.measure]);
+        }
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>

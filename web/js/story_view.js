@@ -24,9 +24,11 @@ function el(tag, attrs = {}, ...children) {
 }
 
 function autoResize(textarea) {
-  if (!textarea) return;
+  if (!textarea || textarea.offsetParent === null) return;
   textarea.style.height = "auto";
-  textarea.style.height = `${textarea.scrollHeight}px`;
+  if (textarea.scrollHeight > 0) {
+    textarea.style.height = `${textarea.scrollHeight}px`;
+  }
 }
 
 function formatBytes(n) {
@@ -225,6 +227,15 @@ export function renderStoryWorkspace(container, story, callbacks) {
     }
   }
 
+  let currentScrollEl = null;
+
+  function resizeEditors() {
+    if (!currentScrollEl || !currentScrollEl.isConnected || currentScrollEl.offsetParent === null) return;
+    currentScrollEl
+      .querySelectorAll("textarea.ed-headline, textarea.ed-subhead, textarea.ed-body")
+      .forEach(autoResize);
+  }
+
   function render() {
     container.replaceChildren();
 
@@ -242,10 +253,15 @@ export function renderStoryWorkspace(container, story, callbacks) {
       "div",
       { className: "action-bar-left" },
       el("span", { className: "mono-meta", textContent: story.id }),
+      el("span", { className: "meta-sep", "aria-hidden": "true", textContent: "·" }),
       el("span", { className: "mono-meta", textContent: langTag }),
+      story.primary_filename
+        ? el("span", { className: "meta-sep action-bar-filename-sep", "aria-hidden": "true", textContent: "·" })
+        : null,
       story.primary_filename
         ? el("span", { className: "field-hint action-bar-filename", textContent: story.primary_filename })
         : null,
+      el("span", { className: "meta-sep", "aria-hidden": "true", textContent: "·" }),
       saveIndicatorEl
     );
 
@@ -331,7 +347,17 @@ export function renderStoryWorkspace(container, story, callbacks) {
       "div",
       { className: "story-action-bar" },
       leftMeta,
-      el("div", { className: "action-bar-right" }, copyBtn, pubBtn, reeditBtn, docxLink, zipLink, delBtn)
+      el(
+        "div",
+        { className: "action-bar-right" },
+        copyBtn,
+        pubBtn,
+        reeditBtn,
+        el("span", { className: "action-sep", "aria-hidden": "true" }),
+        docxLink,
+        zipLink,
+        delBtn
+      )
     );
     container.append(actionBar);
 
@@ -405,6 +431,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
 
     // 4. Scrollable Content Area
     const scroll = el("div", { className: "story-scroll" });
+    currentScrollEl = scroll;
     container.append(scroll);
 
     const banners = buildContextualBanners();
@@ -418,9 +445,26 @@ export function renderStoryWorkspace(container, story, callbacks) {
     }
 
     // Auto-size textareas once mounted
-    requestAnimationFrame(() => {
+    const resizeAll = () => {
+      if (!scroll.isConnected || scroll.offsetParent === null) return;
       scroll.querySelectorAll("textarea.ed-headline, textarea.ed-subhead, textarea.ed-body").forEach(autoResize);
-    });
+    };
+    requestAnimationFrame(resizeAll);
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => requestAnimationFrame(resizeAll));
+    }
+
+    const onLayoutChange = () => {
+      if (!scroll.isConnected) {
+        window.removeEventListener("opendesk:appearance-changed", onLayoutChange);
+        window.removeEventListener("resize", onLayoutChange);
+        return;
+      }
+      if (scroll.offsetParent === null) return;
+      requestAnimationFrame(resizeAll);
+    };
+    window.addEventListener("opendesk:appearance-changed", onLayoutChange);
+    window.addEventListener("resize", onLayoutChange);
   }
 
   function buildContextualBanners() {
@@ -627,7 +671,8 @@ export function renderStoryWorkspace(container, story, callbacks) {
       scheduleSave();
     });
 
-    const nodes = [headlineInput, subheadInput, bodyInput];
+    const headerGroup = el("div", { className: "ed-header-group" }, headlineInput, subheadInput);
+    const nodes = [headerGroup, bodyInput];
 
     // Email body note (if present)
     if ((story.email_body_note || "").trim()) {
@@ -840,5 +885,6 @@ export function renderStoryWorkspace(container, story, callbacks) {
   return {
     copyCleanCms,
     saveEditsNow,
+    resizeEditors,
   };
 }

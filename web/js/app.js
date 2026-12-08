@@ -1,6 +1,7 @@
 // web/js/app.js — OpenDesk Subbing Main Controller
 
 import { api, setUnauthorizedHandler } from "./api.js";
+import { applyAppearance, getSchemeMeta, loadAppearance, toggleLightDark } from "./appearance.js";
 import { renderEmptyWorkspace, renderStoryWorkspace } from "./story_view.js";
 import { renderSettingsView } from "./settings.js";
 
@@ -13,6 +14,7 @@ const state = {
   selectedDetail: null,
   status: null,
   inSettings: false,
+  lastSettingsTab: "appearance",
   storyController: null,
 };
 
@@ -70,22 +72,19 @@ function showToast(msg) {
   setTimeout(() => t.remove(), 2600);
 }
 
-// ---------------- Theme ----------------
-function applyTheme(theme) {
-  const dark = theme === "dark";
-  document.documentElement.classList.add("theme-switching");
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
+// ---------------- Appearance & Theme ----------------
+function syncThemeToggle(prefs) {
+  const mode = getSchemeMeta(prefs && prefs.scheme).mode;
+  const dark = mode === "dark";
   dom.iconMoon.hidden = dark;
   dom.iconSun.hidden = !dark;
-  localStorage.setItem("opendesk_theme", dark ? "dark" : "light");
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      document.documentElement.classList.remove("theme-switching");
-    });
-  });
 }
 
-applyTheme(localStorage.getItem("opendesk_theme") || "light");
+window.addEventListener("opendesk:appearance-changed", (e) => {
+  syncThemeToggle(e.detail);
+});
+
+syncThemeToggle(applyAppearance(loadAppearance(), { persist: false }));
 
 // ---------------- Formatting ----------------
 function relativeTime(iso) {
@@ -283,8 +282,9 @@ function mountStoryDetail(detail) {
 function renderWorkspaceEmpty() {
   state.selectedDetail = null;
   state.storyController = null;
+  const llmReady = Boolean(state.status && state.status.config_health && state.status.config_health.llm_configured);
   renderEmptyWorkspace(dom.workspacePane, state.status, {
-    onOpenSettings: openSettings,
+    onOpenSettings: () => openSettings(llmReady ? "appearance" : "ai"),
     onOpenUpload: openUploadDialog,
   });
 }
@@ -328,12 +328,16 @@ async function refreshAll() {
 }
 
 // ---------------- Settings Navigation ----------------
-function openSettings() {
+function openSettings(initialTab = null) {
   state.inSettings = true;
   dom.deskView.hidden = true;
   dom.settingsView.hidden = false;
   dom.btnSettings.classList.add("is-active");
   renderSettingsView(dom.settingsView, {
+    initialTab: initialTab || state.lastSettingsTab || "appearance",
+    onTabChange: (tab) => {
+      state.lastSettingsTab = tab;
+    },
     onClose: closeSettings,
     onSaved: () => refreshAll(),
     onToast: showToast,
@@ -345,6 +349,14 @@ function closeSettings() {
   dom.settingsView.hidden = true;
   dom.deskView.hidden = false;
   dom.btnSettings.classList.remove("is-active");
+  if (state.storyController && state.storyController.resizeEditors) {
+    requestAnimationFrame(() => state.storyController && state.storyController.resizeEditors());
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => {
+        requestAnimationFrame(() => state.storyController && state.storyController.resizeEditors());
+      });
+    }
+  }
   refreshAll();
 }
 
@@ -408,8 +420,7 @@ dom.lightboxDialog.addEventListener("click", (e) => {
 
 // ---------------- Topbar & Rail Events ----------------
 dom.btnTheme.addEventListener("click", () => {
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  applyTheme(next);
+  toggleLightDark();
 });
 
 dom.btnSettings.addEventListener("click", () => {
