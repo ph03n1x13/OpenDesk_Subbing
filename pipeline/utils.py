@@ -12,16 +12,23 @@ Windows behave identically:
 from __future__ import annotations
 
 from contextlib import contextmanager
+import csv
 from dataclasses import dataclass
 import datetime
 import hashlib
+import io
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 import re
 import shutil
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 # ---------------------------------------------------------------------------
 # 1. PROJECT DIRECTORY CONSTANTS
@@ -87,8 +94,16 @@ class WorkspacePaths:
         return self.staging_batch_dir / "batch_out.txt"
 
     @property
+    def manual_claim_file(self) -> Path:
+        return self.staging_batch_dir / "manual_claim.json"
+
+    @property
     def flush_state_file(self) -> Path:
         return self.state_dir / "last_daily_flush.json"
+
+    @property
+    def abort_backoff_file(self) -> Path:
+        return self.state_dir / "llm_backoff.json"
 
     @property
     def ledger_db_file(self) -> Path:
@@ -389,19 +404,39 @@ def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        # On Windows, `os.kill(pid, 0)` raises SystemError/OSError inconsistently;
-        # check `tasklist` output safely without opening a console window.
+        # Prefer Windows kernel32 OpenProcess + STILL_ACTIVE (259); fall back to CSV tasklist.
+        try:
+            import ctypes
+
+            process_query_limited_info = 0x1000
+            still_active = 259
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(process_query_limited_info, False, pid)
+            if handle:
+                try:
+                    exit_code = ctypes.c_uint(0)
+                    if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                        return exit_code.value == still_active
+                    return True
+                finally:
+                    kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+
         import subprocess
 
         kwargs = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
         res = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
             capture_output=True,
             text=True,
             check=False,
             **kwargs,
         )
-        return str(pid) in res.stdout
+        for row in csv.reader(io.StringIO(res.stdout)):
+            if len(row) >= 2 and row[1].strip() == str(pid):
+                return True
+        return False
     else:
         try:
             os.kill(pid, 0)
@@ -414,43 +449,76 @@ def _is_pid_alive(pid: int) -> bool:
 
 class ProcessLock:
     """
-    Context manager preventing two `--once` cron jobs or `--daemon` instances
-    from running concurrently. Automatically cleans up stale locks left behind
-    if a previous process crashed or lost power.
+    Context manager preventing two `--once` cron jobs, `--daemon` instances, or
+    `/edit-prs` commands from running concurrently. Uses OS advisory file locking
+    (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows) so stale locks left by
+    crashed processes are recovered atomically without TOCTOU unlink races.
     """
 
     def __init__(self, lock_path: Path | None = None, max_stale_seconds: int = 7200) -> None:
         self.lock_path = lock_path if lock_path is not None else get_paths().lock_file
         self.max_stale_seconds = max_stale_seconds
         self.acquired = False
+        self._fh: Any = None
 
     def acquire(self) -> bool:
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if self.lock_path.exists():
-            try:
-                raw = self.lock_path.read_text(encoding="utf-8").strip()
-                existing_pid = int(raw.split()[0])
-                age = datetime.datetime.now().timestamp() - self.lock_path.stat().st_mtime
-                if _is_pid_alive(existing_pid) and age < self.max_stale_seconds:
-                    return False
-            except (ValueError, OSError, IndexError):
-                pass
-            # Stale lock from a dead process -> remove safely
-            self.lock_path.unlink(missing_ok=True)
-
-        try:
-            with self.lock_path.open("x", encoding="utf-8") as fh:
-                fh.write(f"{os.getpid()} {now_iso()}\n")
-            self.acquired = True
+        if self.acquired:
             return True
-        except FileExistsError:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = self.lock_path.open("a+", encoding="utf-8")
+        try:
+            if os.name == "nt":
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[name-defined]
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[name-defined]
+        except OSError:
+            fh.close()
             return False
 
+        try:
+            fh.seek(0)
+            fh.truncate(0)
+            fh.write(f"{os.getpid()} {now_iso()}\n")
+            fh.flush()
+            self._fh = fh
+            self.acquired = True
+            return True
+        except Exception:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[name-defined]
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)  # type: ignore[name-defined]
+            except OSError:
+                pass
+            fh.close()
+            raise
+
     def release(self) -> None:
-        if self.acquired:
+        if not self.acquired:
+            return
+        fh = self._fh
+        self._fh = None
+        self.acquired = False
+        try:
             self.lock_path.unlink(missing_ok=True)
-            self.acquired = False
+        except OSError:
+            pass
+        if fh is not None:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[name-defined]
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)  # type: ignore[name-defined]
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
 
     def __enter__(self) -> bool:
         return self.acquire()

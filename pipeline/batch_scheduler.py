@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import time
 import uuid
 from pathlib import Path
@@ -36,7 +37,7 @@ from .packager import (
     package_batch_output,
     stage_batch_input,
 )
-from .utils import STATE_DIR, atomic_write_text, get_paths, log_event, today_str
+from .utils import STATE_DIR, atomic_write_text, get_paths, log_event, now_iso, today_str
 
 FLUSH_STATE_FILE = STATE_DIR / "last_daily_flush.json"
 
@@ -176,6 +177,40 @@ def build_batch_slices(
     return slices
 
 
+def write_manual_staging_claim() -> None:
+    """Record an active `/edit-prs` manual staging claim so cron/daemon yields while an editor works."""
+    paths = get_paths()
+    paths.staging_batch_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        paths.manual_claim_file,
+        json.dumps({"claimed_at": now_iso(), "pid": os.getpid()}, indent=2) + "\n",
+    )
+
+
+def clear_manual_staging_claim() -> None:
+    """Remove any active `/edit-prs` manual staging claim."""
+    get_paths().manual_claim_file.unlink(missing_ok=True)
+
+
+def is_manual_staging_active(max_age_minutes: float = 30.0) -> bool:
+    """Return True if an active, unexpired `/edit-prs` batch is currently staged on disk."""
+    paths = get_paths()
+    if not paths.manual_claim_file.is_file() or not paths.batch_manifest_file.is_file():
+        return False
+    try:
+        data = json.loads(paths.manual_claim_file.read_text(encoding="utf-8"))
+        claimed_dt = datetime.datetime.fromisoformat(str(data["claimed_at"]))
+        age_min = (datetime.datetime.now() - claimed_dt).total_seconds() / 60.0
+    except Exception:
+        age_min = (
+            datetime.datetime.now().timestamp() - paths.manual_claim_file.stat().st_mtime
+        ) / 60.0
+    if 0.0 <= age_min < max_age_minutes:
+        return True
+    clear_manual_staging_claim()
+    return False
+
+
 # ---------------------------------------------------------------------------
 # 3. AUTOMATED SINGLE-SHOT BATCH RUNNER
 # ---------------------------------------------------------------------------
@@ -190,6 +225,13 @@ def run_pending_batches_if_triggered(
     Check batch trigger conditions; if met, slice waiting PRs and process them
     via stateless 1-shot Free-Tier API calls. Returns `(total_packaged, total_failed)`.
     """
+    if not force_flush and is_manual_staging_active():
+        log_event(
+            "MANUAL_CLAIM",
+            "Active manual /edit-prs staging claim present; skipping automated batch run.",
+            also_print=True,
+        )
+        return 0, 0
     batch_cfg = config["batch_trigger"]
     llm_cfg = config["llm_providers"]
 
@@ -287,6 +329,7 @@ def stage_next_slice_for_manual_agent(config: dict[str, Any], ledger: ArchiveLed
         print("STATUS: NO_VALID_FILES_IN_BATCH")
         return 0
 
+    write_manual_staging_claim()
     remaining = max(0, len(ready_prs) - len(manifest_items))
     print("STATUS: BATCH_READY")
     print(
@@ -312,6 +355,8 @@ def commit_staged_slice_from_manual_agent(ledger: ArchiveLedger) -> int:
 
     pkg_ok, pkg_fail = package_batch_output(raw_out, manifest_items, ledger)
     remaining = len(ledger.get_ready_prs())
+    if pkg_fail == 0 or remaining == 0:
+        clear_manual_staging_claim()
 
     if pkg_fail > 0:
         print("STATUS: PARTIAL_SAVE_ERROR")

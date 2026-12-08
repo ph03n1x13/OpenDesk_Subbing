@@ -513,15 +513,27 @@ def main() -> int:
             from pipeline.batch_scheduler import stage_next_slice_for_manual_agent
             from pipeline.config_loader import ConfigManager
             from pipeline.ledger import ArchiveLedger
+            from pipeline.utils import ProcessLock, ensure_workspace_Skeleton
 
-            return stage_next_slice_for_manual_agent(
-                ConfigManager().get_config(strict=True), ArchiveLedger()
-            )
+            ensure_workspace_Skeleton()
+            with ProcessLock() as acquired:
+                if not acquired:
+                    print("STATUS: LOCK_BUSY")
+                    return 1
+                return stage_next_slice_for_manual_agent(
+                    ConfigManager().get_config(strict=True), ArchiveLedger()
+                )
         if args.commit_manual:
             from pipeline.batch_scheduler import commit_staged_slice_from_manual_agent
             from pipeline.ledger import ArchiveLedger
+            from pipeline.utils import ProcessLock, ensure_workspace_Skeleton
 
-            return commit_staged_slice_from_manual_agent(ArchiveLedger())
+            ensure_workspace_Skeleton()
+            with ProcessLock() as acquired:
+                if not acquired:
+                    print("STATUS: LOCK_BUSY")
+                    return 1
+                return commit_staged_slice_from_manual_agent(ArchiveLedger())
         if args.daemon:
             return run_daemon_loop(skip_fetch=args.no_fetch)
         if args.flush_now:

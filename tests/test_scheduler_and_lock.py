@@ -9,9 +9,19 @@ import datetime
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from pipeline.batch_scheduler import _check_daily_flush_slot, build_batch_slices
-from pipeline.utils import ProcessLock, ensure_workspace_Skeleton, use_workspace_root
+from pipeline.batch_scheduler import (
+    _check_daily_flush_slot,
+    build_batch_slices,
+    clear_manual_staging_claim,
+    is_manual_staging_active,
+    run_pending_batches_if_triggered,
+    write_manual_staging_claim,
+)
+from pipeline.config_loader import DEFAULT_CONFIG, Secrets
+from pipeline.ledger import ArchiveLedger
+from pipeline.utils import ProcessLock, _is_pid_alive, ensure_workspace_Skeleton, get_paths, use_workspace_root
 
 
 class SchedulerAndLockTests(unittest.TestCase):
@@ -74,6 +84,35 @@ class SchedulerAndLockTests(unittest.TestCase):
                 self.assertTrue(recovered)
                 self.assertTrue(lock_path.exists())
             self.assertFalse(lock_path.exists())
+
+    def test_manual_staging_claim_blocks_auto_batch_until_cleared(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with use_workspace_root(Path(tmp)):
+                ensure_workspace_Skeleton()
+                paths = get_paths()
+                paths.batch_manifest_file.write_text('{"items": []}', encoding="utf-8")
+                write_manual_staging_claim()
+                self.assertTrue(is_manual_staging_active())
+
+                res = run_pending_batches_if_triggered(
+                    config=DEFAULT_CONFIG,
+                    secrets=Secrets("", 993, "", "", True, "gem", ""),
+                    ledger=ArchiveLedger(),
+                    force_flush=False,
+                )
+                self.assertEqual(res, (0, 0))
+                clear_manual_staging_claim()
+                self.assertFalse(is_manual_staging_active())
+
+    def test_windows_pid_csv_check_avoids_substring_false_positives(self) -> None:
+        fake_csv = '"python.exe","1234","Console","1","12,000 K"\n'
+        with (
+            patch("pipeline.utils.os.name", "nt"),
+            patch("subprocess.run") as mock_run,
+        ):
+            mock_run.return_value.stdout = fake_csv
+            self.assertFalse(_is_pid_alive(12))
+            self.assertTrue(_is_pid_alive(1234))
 
 
 if __name__ == "__main__":
