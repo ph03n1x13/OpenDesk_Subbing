@@ -326,7 +326,7 @@ class NewsroomE2ECUJTests(unittest.TestCase):
                 [
                     ("gemini", "gemini-2.5-flash"),
                     ("gemini", "gemini-2.5-flash-lite"),
-                    ("openrouter", "google/gemini-2.0-flash-exp:free"),
+                    ("openrouter", "openrouter/free"),
                 ],
             )
             self.assertEqual(len(h.ready_stories()), 5)

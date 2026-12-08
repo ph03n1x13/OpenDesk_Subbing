@@ -95,7 +95,7 @@
       },
       {
         "provider": "openrouter",
-        "model": "google/gemini-2.0-flash-exp:free"
+        "model": "openrouter/free"
       }
     ]
   }

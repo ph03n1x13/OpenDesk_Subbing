@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -96,7 +97,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "model_chain": [
             {"provider": "gemini", "model": "gemini-2.5-flash"},
             {"provider": "gemini", "model": "gemini-2.5-flash-lite"},
-            {"provider": "openrouter", "model": "google/gemini-2.0-flash-exp:free"},
+            {"provider": "openrouter", "model": "openrouter/free"},
         ],
     },
 }
@@ -130,6 +131,18 @@ class Secrets:
         return bool(self.gemini_api_key or self.openrouter_api_key)
 
 
+def _parse_env_value(raw_val: str) -> str:
+    """Unwrap a matching outer quote pair or strip unquoted `#` inline comments."""
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in ('"', "'"):
+        quote = val[0]
+        end = val.find(quote, 1)
+        return val[1:end] if end != -1 else val[1:]
+    return re.split(r"\s+#", val, maxsplit=1)[0].strip()
+
+
 def parse_env_file(env_path: Path | None = None) -> dict[str, str]:
     """Read key=value pairs from `.env` (UTF-8), letting real OS env vars override."""
     target_env = env_path if env_path is not None else get_paths().env_file
@@ -140,7 +153,7 @@ def parse_env_file(env_path: Path | None = None) -> dict[str, str]:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, val = line.split("=", 1)
-            values[key.strip()] = val.strip().strip('"').strip("'")
+            values[key.strip()] = _parse_env_value(val)
 
     tracked_keys = (
         "IMAP_HOST",
@@ -221,6 +234,8 @@ def _require_number(
         raise ConfigError(
             f"Invalid type for '{path}': expected number, got {type(val).__name__} ({val!r})"
         )
+    if not math.isfinite(val):
+        raise ConfigError(f"Out-of-range '{path}': non-finite number ({val!r}) is not allowed")
     if min_val is not None and val < min_val:
         raise ConfigError(f"Out-of-range '{path}': {val} is below minimum {min_val}")
     if max_val is not None and val > max_val:
@@ -551,12 +566,14 @@ class ConfigManager:
             self._last_mtime_ns = stat.st_mtime_ns
             return validated
 
-        except ConfigError as cerr:
+        except (ConfigError, OSError, UnicodeDecodeError) as exc:
             if strict or self._cached_config is None:
-                raise
+                if isinstance(exc, ConfigError):
+                    raise
+                raise ConfigError(f"Failed reading {self.config_path.name}: {exc}") from exc
             log_event(
                 "CONFIG_RELOAD_ERR",
-                f"Rejected invalid live edit to {self.config_path.name} ({cerr}); keeping previous valid config.",
+                f"Rejected invalid live edit to {self.config_path.name} ({exc}); keeping previous valid config.",
                 also_print=True,
             )
             return self._cached_config
