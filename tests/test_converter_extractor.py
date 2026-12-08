@@ -6,22 +6,28 @@ tests/test_converter_extractor.py — Focused Unit Tests for `pipeline/converter
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import docx
+from docx.enum.style import WD_STYLE_TYPE
 try:
     import pymupdf
 except ImportError:  # pragma: no cover
     import fitz as pymupdf  # type: ignore[no-redef]
 
 from pipeline.converter_extractor import (
+    convert_legacy_to_docx,
+    extract_and_select_primary,
     extract_docx_text,
     extract_pdf_text,
     extract_txt_file,
     html_to_plain_text,
 )
 from pipeline.utils import ensure_workspace_Skeleton, use_workspace_root
+from tests.harness import make_pdf_bytes
 
 
 class ConverterExtractorTests(unittest.TestCase):
@@ -97,6 +103,138 @@ class ConverterExtractorTests(unittest.TestCase):
         self.assertIn("Metric | Value", plain)
         self.assertIn("Profit | Tk500 crore", plain)
         self.assertIn("End &reg", plain)
+
+    def test_ascii_heavy_bijoy_font_docx_is_quarantined_and_english_pdf_selected(self) -> None:
+        bijoy_docx = self.root / "bijoy_ascii.docx"
+        doc = docx.Document()
+        p = doc.add_paragraph()
+        run = p.add_run(
+            "Avwg evsjv‡`k ব্যাংক খাতে নতুন প্রকল্প ও বিনিয়োগের ঘোষণা নিয়ে আজ সংবাদ সম্মেলনে বক্তব্য রাখছি।"
+        )
+        # Replace Bengali part with purely ASCII-heavy Bijoy string (> 92% ASCII)
+        run.text = (
+            "Avwg evsjv‡`k ব্যাংক".replace("ব্যাংক", "RbMY AvR নতুন".replace("নতুন", "bZzb"))
+            + " "
+            + " ".join(["Avwg evsjv‡`k bZzb cÖKí"] * 6)
+        )
+        # Ensure pure ASCII Bijoy payload (100% ASCII chars, passes char ratio without font check)
+        run.text = " ".join(["Avwg evsjv`k bZzb cÖKí"] * 6).replace("Ö", "O").replace("í", "i")
+        run.font.name = "SutonnyMJ"
+        doc.save(str(bijoy_docx))
+
+        en_pdf = self.root / "valid_en.pdf"
+        en_pdf.write_bytes(
+            make_pdf_bytes(
+                "Prime Bank PLC launched a regional credit guarantee programme in Dhaka on "
+                "12 May 2026 to finance 300 export-oriented small enterprises across seven districts."
+            )
+        )
+
+        outcome = extract_and_select_primary([bijoy_docx, en_pdf])
+        self.assertIsNotNone(outcome.selected)
+        assert outcome.selected is not None
+        self.assertEqual(outcome.selected.original_name, "valid_en.pdf")
+        self.assertTrue(any("SutonnyMJ" in reason for _, reason in outcome.rejected_reasons))
+
+    def test_unused_bijoy_style_and_unicode_bangla_not_falsely_quarantined(self) -> None:
+        unused_style_docx = self.root / "unused_style.docx"
+        doc = docx.Document()
+        st = doc.styles.add_style("LegacyUnused", WD_STYLE_TYPE.CHARACTER)
+        st.font.name = "SutonnyMJ"
+        p = doc.add_paragraph()
+        r = p.add_run(
+            "National Agricultural Bank announced a Tk 400 crore green credit line in Dhaka today "
+            "for cold storage facilities."
+        )
+        r.font.name = "Calibri"
+        doc.save(str(unused_style_docx))
+
+        bn_utf8_docx = self.root / "utf8_bn.docx"
+        bn_doc = docx.Document()
+        bp = bn_doc.add_paragraph()
+        br = bp.add_run(
+            "বাংলাদেশ ব্যাংক আজ ঢাকায় রপ্তানি খাতে ৪০০ কোটি টাকার নতুন সবুজ অর্থায়ন কর্মসূচি ঘোষণা করেছে।"
+        )
+        br.font.name = "SutonnyMJ"
+        bn_doc.save(str(bn_utf8_docx))
+
+        out_en = extract_and_select_primary([unused_style_docx])
+        self.assertIsNotNone(out_en.selected)
+        self.assertEqual(out_en.selected.original_name, "unused_style.docx")
+
+        out_bn = extract_and_select_primary([bn_utf8_docx])
+        self.assertIsNotNone(out_bn.selected)
+        self.assertEqual(out_bn.selected.language, "bn")
+
+    def test_bijoy_pdf_font_quarantined_even_with_ascii_text(self) -> None:
+        pdf_path = self.root / "bijoy_pdf.pdf"
+        pdf_path.write_bytes(
+            make_pdf_bytes(
+                "Avwg evsjv`k bZzb cÖKí ঘোষণা".replace("ঘোষণা", "cÖKí")
+                + " "
+                + " ".join(["Avwg evsjv`k bZzb cÖKí"] * 6).replace("Ö", "O").replace("í", "i")
+            )
+        )
+        fake_page = type(
+            "_FakePage",
+            (),
+            {
+                "get_text": lambda self, *a, **kw: " ".join(["Avwg evsjv`k bZzb cOKi"] * 6),
+                "get_fonts": lambda self, full=True: [(1, "ttf", "TrueType", "ABCDEE+SutonnyMJ", "F1", "WinAnsi")],
+            },
+        )()
+
+        class _FakePDF:
+            needs_pass = False
+
+            def __enter__(self) -> _FakePDF:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def __iter__(self):
+                return iter([fake_page])
+
+        with patch("pipeline.converter_extractor.pymupdf.open", return_value=_FakePDF()):
+            outcome = extract_and_select_primary([pdf_path])
+        self.assertIsNone(outcome.selected)
+        self.assertTrue(any("SutonnyMJ" in r for _, r in outcome.rejected_reasons))
+
+    def test_convert_legacy_to_docx_isolates_dirs_and_reports_stderr_and_timeout(self) -> None:
+        legacy_doc = self.root / "sample.doc"
+        legacy_doc.write_bytes(b"dummy legacy doc")
+        seen_cmds: list[list[str]] = []
+
+        def _fake_fail(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="broken filter")
+
+        with (
+            patch("pipeline.converter_extractor.find_libreoffice", return_value="/usr/bin/soffice"),
+            patch("pipeline.converter_extractor.subprocess.run", side_effect=_fake_fail),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                convert_legacy_to_docx(legacy_doc)
+
+        self.assertIn("exit 1", str(ctx.exception))
+        self.assertIn("broken filter", str(ctx.exception))
+        cmd = seen_cmds[0]
+        user_inst = next(c for c in cmd if c.startswith("-env:UserInstallation="))
+        out_arg = cmd[cmd.index("--outdir") + 1]
+        self.assertTrue(user_inst.endswith("/profile"))
+        self.assertTrue(out_arg.endswith("/out"))
+
+        with (
+            patch("pipeline.converter_extractor.find_libreoffice", return_value="/usr/bin/soffice"),
+            patch(
+                "pipeline.converter_extractor.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd="soffice", timeout=120),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx2:
+                convert_legacy_to_docx(legacy_doc)
+        self.assertIn("timed out", str(ctx2.exception))
 
 
 if __name__ == "__main__":

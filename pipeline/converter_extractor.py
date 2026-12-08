@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import docx
+from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 try:
@@ -36,7 +37,8 @@ except ImportError:  # pragma: no cover
 from .utils import log_event, sha256_bytes
 
 # Legacy ANSI / broken glyph characters commonly emitted by non-Unicode Bijoy fonts
-LEGACY_GARBLED_CHARS = set("†‡ˆ‰Š‹ŒŽ™š›œžŸ¡¢¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿")
+LEGACY_GARBLED_CHARS = set("†‡ˆ‰Š‹ŒŽ™š›œžŸ¡¢¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿„˜ƒ")
+BIJOY_FONT_KEYWORDS = ("sutonny", "bijoy", "boishakhi", "tonny", "bangsee", "sulekha", "proshika")
 
 LEGACY_CONVERT_EXTENSIONS = {".doc", ".rtf", ".odt"}
 MIN_WORDS_VALID_PR = 15
@@ -174,8 +176,12 @@ def convert_legacy_to_docx(src_path: Path, custom_soffice: str = "") -> Path:
         )
 
     with tempfile.TemporaryDirectory() as tmp_dir:
-        # LibreOffice needs an isolated user profile dir so concurrent or locked runs never collide
-        profile_uri = Path(tmp_dir).as_uri()
+        # Isolate LibreOffice profile and output directories so internal profile files never mix with --outdir
+        profile_dir = Path(tmp_dir) / "profile"
+        out_dir = Path(tmp_dir) / "out"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        profile_uri = profile_dir.as_uri()
         cmd = [
             soffice,
             f"-env:UserInstallation={profile_uri}",
@@ -183,17 +189,36 @@ def convert_legacy_to_docx(src_path: Path, custom_soffice: str = "") -> Path:
             "--convert-to",
             "docx",
             "--outdir",
-            str(tmp_dir),
+            str(out_dir),
             str(src_path),
         ]
         kwargs: dict[str, Any] = {}
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-        subprocess.run(cmd, capture_output=True, timeout=120, check=False, **kwargs)
-        produced = Path(tmp_dir) / f"{src_path.stem}.docx"
-        if not produced.is_file() or produced.stat().st_size == 0:
-            raise RuntimeError(f"LibreOffice failed converting {src_path.name} to .docx")
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                check=False,
+                **kwargs,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"LibreOffice timed out after 120s converting {src_path.name}"
+            ) from exc
+
+        produced = out_dir / f"{src_path.stem}.docx"
+        if res.returncode != 0 or not produced.is_file() or produced.stat().st_size == 0:
+            err_tail = (res.stderr or res.stdout or "").strip()[-300:]
+            detail = f"; stderr={err_tail!r}" if err_tail else ""
+            raise RuntimeError(
+                f"LibreOffice failed converting {src_path.name} to .docx (exit {res.returncode}{detail})"
+            )
 
         dest_docx = src_path.parent / f".converted_{src_path.stem}.docx"
         dest_docx.write_bytes(produced.read_bytes())
@@ -358,6 +383,110 @@ def count_words(text: str) -> int:
     return len(text.split())
 
 
+def _is_bijoy_font_name(name: str | None) -> bool:
+    if not name:
+        return False
+    lower = name.lower()
+    return any(kw in lower for kw in BIJOY_FONT_KEYWORDS)
+
+
+def _has_unicode_bengali(text: str, min_chars: int = 10) -> bool:
+    return sum(1 for ch in text if "\u0980" <= ch <= "\u09FF") >= min_chars
+
+
+def _extract_rfonts_names(rpr: Any) -> list[str]:
+    if rpr is None:
+        return []
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        return []
+    names: list[str] = []
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        val = rfonts.get(qn(attr))
+        if val:
+            names.append(val)
+    return names
+
+
+def _style_chain_fonts(style: Any) -> list[str]:
+    seen: set[int] = set()
+    cur = style
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        names: list[str] = []
+        if getattr(cur, "font", None) and cur.font.name:
+            names.append(cur.font.name)
+        names.extend(_extract_rfonts_names(cur._element.find(qn("w:rPr"))))
+        if names:
+            return names
+        cur = getattr(cur, "base_style", None)
+    return []
+
+
+def _doc_default_fonts(document: docx.document.Document) -> list[str]:
+    styles_el = document.styles._element
+    doc_defaults = styles_el.find(qn("w:docDefaults"))
+    if doc_defaults is None:
+        return []
+    rpr_def = doc_defaults.find(qn("w:rPrDefault"))
+    if rpr_def is None:
+        return []
+    return _extract_rfonts_names(rpr_def.find(qn("w:rPr")))
+
+
+def _detect_legacy_bijoy_font_docx(file_path: Path) -> str | None:
+    """Return a legacy Bijoy font name if used on non-empty runs in a `.docx` file."""
+    document = docx.Document(str(file_path))
+    default_fonts = _doc_default_fonts(document)
+
+    def _iter_paras() -> list[Paragraph]:
+        all_p = list(document.paragraphs)
+        for tbl in document.tables:
+            for row in tbl.rows:
+                seen_cells: set[int] = set()
+                for cell in row.cells:
+                    if id(cell._tc) in seen_cells:
+                        continue
+                    seen_cells.add(id(cell._tc))
+                    all_p.extend(cell.paragraphs)
+        return all_p
+
+    for para in _iter_paras():
+        style_fonts: list[str] | None = None
+        for run in para.runs:
+            if not run.text or not run.text.strip():
+                continue
+            run_fonts: list[str] = []
+            if run.font.name:
+                run_fonts.append(run.font.name)
+            run_fonts.extend(_extract_rfonts_names(run._element.find(qn("w:rPr"))))
+
+            if not run_fonts:
+                if style_fonts is None:
+                    style_fonts = _style_chain_fonts(para.style) or default_fonts
+                resolved = style_fonts
+            else:
+                resolved = run_fonts
+
+            for fname in resolved:
+                if _is_bijoy_font_name(fname):
+                    return fname
+    return None
+
+
+def _detect_legacy_bijoy_font_pdf(file_path: Path) -> str | None:
+    """Return a legacy Bijoy font name if embedded/referenced in a `.pdf` page."""
+    with pymupdf.open(str(file_path)) as pdf_doc:
+        if pdf_doc.needs_pass:
+            return None
+        for page in pdf_doc:
+            for font_info in page.get_fonts(full=True):
+                font_name = str(font_info[3]) if len(font_info) > 3 and font_info[3] else ""
+                if _is_bijoy_font_name(font_name):
+                    return font_name
+    return None
+
+
 def check_text_health(text: str, max_words: int = 15000) -> tuple[bool, str]:
     """
     Validate extracted text against newsroom failure modes:
@@ -445,6 +574,7 @@ def extract_and_select_primary(
         ext = doc_path.suffix.lower()
         temp_converted: Path | None = None
         was_converted = False
+        bijoy_font: str | None = None
 
         try:
             raw_sha = sha256_bytes(doc_path.read_bytes())
@@ -452,11 +582,14 @@ def extract_and_select_primary(
             if ext in LEGACY_CONVERT_EXTENSIONS:
                 temp_converted = convert_legacy_to_docx(doc_path, libreoffice_custom_path)
                 extracted = extract_docx_text(temp_converted)
+                bijoy_font = _detect_legacy_bijoy_font_docx(temp_converted)
                 was_converted = True
             elif ext == ".docx":
                 extracted = extract_docx_text(doc_path)
+                bijoy_font = _detect_legacy_bijoy_font_docx(doc_path)
             elif ext == ".pdf":
                 extracted = extract_pdf_text(doc_path)
+                bijoy_font = _detect_legacy_bijoy_font_pdf(doc_path)
             elif ext == ".txt":
                 extracted = extract_txt_file(doc_path)
             else:
@@ -470,6 +603,15 @@ def extract_and_select_primary(
         finally:
             if temp_converted and temp_converted.exists():
                 temp_converted.unlink(missing_ok=True)
+
+        if bijoy_font and not _has_unicode_bengali(extracted):
+            rejected_reasons.append(
+                (
+                    doc_path.name,
+                    f"Legacy non-UTF-8 Bijoy font detected ({bijoy_font}; requires human check)",
+                )
+            )
+            continue
 
         healthy, reason = check_text_health(extracted, max_words=max_words_single_pr)
         if not healthy:
