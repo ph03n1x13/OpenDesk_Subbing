@@ -30,10 +30,7 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parent
 WEB_DIR = PROJECT_ROOT / "web"
 
-ENV_EXAMPLE_FILE = PROJECT_ROOT / ".env.example"
-CONFIG_EXAMPLE_FILE = PROJECT_ROOT / "config.example.json"
 STYLE_GUIDE_DEFAULT_FILE = PROJECT_ROOT / "style_guide.md"
-REQUIREMENTS_FILE = PROJECT_ROOT / "requirements.txt"
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")

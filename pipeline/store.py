@@ -1,9 +1,9 @@
 """
 pipeline/store.py — SQLite WAL Single Source of Truth (`state/desk.db`)
 =======================================================================
-Replaces folder-based state (`unedited/`, `ready_for_cms/`, `needs_check/`)
-and JSON sidecars (`last_daily_flush.json`, `llm_backoff.json`) with one
-crash-safe SQLite database + content-addressed `blobs/`.
+Stores all stories, attachments metadata, deduplication fingerprints,
+batch scheduling state, LLM usage telemetry, and activity logs in one
+SQLite WAL database alongside content-addressed `blobs/`.
 """
 
 from __future__ import annotations

@@ -1,5 +1,5 @@
 """
-pipeline/converter_extractor.py — Multi-Format Converter, Health Screener & English Picker
+pipeline/extractor.py — Multi-Format Converter, Health Screener & English Picker
 ==========================================================================================
 Runs 100% locally (`0` LLM tokens, `0` API calls):
 1. Converts legacy `.doc`, `.rtf`, and `.odt` files to `.docx` via headless LibreOffice.

@@ -1,8 +1,4 @@
-# ==============================================================================
-# OpenDesk_Subbing — Git Ignore Rules (Secrets, Live Config, State, Blobs & Venv)
-# ==============================================================================
-
-# 1. Secrets & Live Config (NEVER commit real keys, PINs, or emails)
+# Secrets & live config (never commit)
 .env
 .env.*
 !.env.example
@@ -13,33 +9,27 @@ config.json
 *secret*
 *credentials*
 
-# 2. Python Virtual Environments & Bytecode
+# Python
 .venv/
 venv/
-env/
-ENV/
 __pycache__/
 *.py[cod]
-*$py.class
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
 
-# 3. Runtime State Database, Content Blobs, Locks & Logs
+# Runtime state, blobs & logs
 state/
 blobs/
 logs/
-workspace/
 *.log
 *.db
 *.db-wal
 *.db-shm
 *.lock
 
-# 4. Local Test Artifacts & Archives
-tests/tmp_*/
-tests/output_*/
+# Archives & temp files
 *.zip
 *.tar
 *.tar.gz
@@ -47,12 +37,11 @@ tests/output_*/
 *.bak
 *.tmp
 
-# 5. OS & Editor Temporary Files
+# OS & editor
 ~$*
 .~lock.*
 .DS_Store
 Thumbs.db
-desktop.ini
 .vscode/
 .idea/
 *.swp
