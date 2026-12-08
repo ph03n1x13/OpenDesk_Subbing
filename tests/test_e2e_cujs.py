@@ -98,13 +98,13 @@ class NewsroomE2ECUJTests(unittest.TestCase):
                 subject="Updated Q2 advertising rate card",
                 attachments=[("rates.docx", make_docx_bytes([valid_body]), "application", "vnd.openxmlformats-officedocument.wordprocessingml.document")],
             )
-            # 3. Whitelisted colleague forwarding a blocked domain (using space before email for current regex)
+            # 3. Whitelisted colleague forwarding a blocked domain (Gmail-style Name <email>)
             h.receive_email(
                 sender="desk@newsroom.org",
                 subject="Fwd: Exclusive corporate webinar",
                 body=(
                     "---------- Forwarded message ---------\n"
-                    "From: marketing@promo-blast.org\n"
+                    "From: Marketing Team <marketing@promo-blast.org>\n"
                     "Date: Tue, 08 Dec 2026 09:00:00 +0600\n\n"
                     "See attached."
                 ),

@@ -25,6 +25,7 @@ import datetime
 import email
 from email.header import decode_header, make_header
 from email.message import Message
+import email.policy
 import email.utils
 import imaplib
 from pathlib import Path
@@ -67,12 +68,14 @@ from .utils import (
     unique_file_path,
 )
 
-# Regex extracting original sender address inside `---------- Forwarded message ---------` blocks
+# Regex extracting original From header line inside `---------- Forwarded message ---------` blocks
 FORWARDED_FROM_RE = re.compile(
     r"(?:Forwarded message|Original Message)[\s\S]{0,250}?"
-    r"From\s*:\s*[^\n<]*?([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)",
+    r"From\s*:\s*([^\n]+)",
     re.IGNORECASE,
 )
+_ANGLE_ADDR_RE = re.compile(r"<([^<>\s@]+@[^<>\s@]+)>")
+_BARE_ADDR_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
 
 
 # ---------------------------------------------------------------------------
@@ -89,9 +92,32 @@ def decode_mime_header(value: str | None) -> str:
 
 
 def extract_email_addr(raw_from: str) -> str:
-    """Return lowercase email address from `Name <user@domain.com>`."""
-    _, addr = email.utils.parseaddr(raw_from or "")
-    return addr.strip().lower()
+    """Return lowercase email address from `Name <user@domain.com>`, including unquoted commas."""
+    text = raw_from or ""
+    _, addr = email.utils.parseaddr(text)
+    if addr and "@" in addr:
+        return addr.strip().lower()
+    angle = _ANGLE_ADDR_RE.search(text)
+    if angle:
+        return angle.group(1).strip().lower()
+    bare = _BARE_ADDR_RE.search(text)
+    if bare:
+        return bare.group(0).strip().lower()
+    return ""
+
+
+def _extract_sender_from_header(hdr_msg: Message) -> str:
+    """Extract lowercase sender address using `email.policy.default` structured headers first."""
+    from_hdr = hdr_msg.get("From")
+    if from_hdr is None:
+        return ""
+    addresses = getattr(from_hdr, "addresses", None)
+    if addresses:
+        for addr_obj in addresses:
+            spec = getattr(addr_obj, "addr_spec", "")
+            if spec and "@" in spec:
+                return spec.strip().lower()
+    return extract_email_addr(decode_mime_header(str(from_hdr)))
 
 
 def is_blacklisted(
@@ -157,12 +183,13 @@ def is_valid_press_photo(
     if len(payload) < min_kb * 1024:
         return False, f"Image smaller than {min_kb} KB ({len(payload) // 1024} KB; likely icon)"
 
-    # Inline CID images under 60 KB referenced inside HTML `img src="cid:..."` are signature logos
-    clean_cid = content_id.strip("<> ")
+    # Inline (or dispositionless) CID images under 60 KB referenced inside HTML `cid:...` are signature logos
+    disp_lower = (content_disposition or "").lower()
+    clean_cid = content_id.strip("<> ").lower()
     if (
-        content_disposition == "inline"
+        ("inline" in disp_lower or not disp_lower)
         and clean_cid
-        and f"cid:{clean_cid}" in html_body
+        and f"cid:{clean_cid}" in (html_body or "").lower()
         and len(payload) < 60 * 1024
     ):
         return False, "Inline HTML signature CID image"
@@ -697,11 +724,11 @@ def poll_mailbox(
             if h_status != "OK" or not h_data or not isinstance(h_data[0], tuple):
                 continue
 
-            hdr_msg = email.message_from_bytes(h_data[0][1])
-            msg_id = decode_mime_header(hdr_msg.get("Message-ID"))
-            outer_sender = extract_email_addr(decode_mime_header(hdr_msg.get("From")))
-            subject = decode_mime_header(hdr_msg.get("Subject"))
-            date_hdr = decode_mime_header(hdr_msg.get("Date")) or now_iso()
+            hdr_msg = email.message_from_bytes(h_data[0][1], policy=email.policy.default)
+            msg_id = decode_mime_header(str(hdr_msg.get("Message-ID") or ""))
+            outer_sender = _extract_sender_from_header(hdr_msg)
+            subject = decode_mime_header(str(hdr_msg.get("Subject") or ""))
+            date_hdr = decode_mime_header(str(hdr_msg.get("Date") or "")) or now_iso()
 
             if ledger.is_email_seen(imap_key, msg_id):
                 continue
@@ -743,7 +770,8 @@ def poll_mailbox(
             if bool(filt_cfg.get("inspect_forwarded_headers", True)) and body_text:
                 fwd_match = FORWARDED_FROM_RE.search(body_text[:2500])
                 if fwd_match:
-                    forwarded_sender = fwd_match.group(1).strip().lower()
+                    parsed_fwd = extract_email_addr(fwd_match.group(1))
+                    forwarded_sender = parsed_fwd or None
 
             if forwarded_sender:
                 blocked_inner, inner_reason = is_blacklisted(
