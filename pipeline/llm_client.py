@@ -111,17 +111,11 @@ class LLMCallResult:
 
 
 def build_system_instruction(extra_instruction: str = "") -> str:
-    """Combine `style_guide.md` (without legacy Sec 9/10 text formats) with JSON directive."""
+    """Combine `style_guide.md` with the structured JSON editorial directive."""
     sg_path = get_paths().style_guide_file
     if not sg_path.is_file():
         raise FileNotFoundError(f"Missing style guide: {sg_path}")
     style_guide = sg_path.read_text(encoding="utf-8").strip()
-    # Strip Sections 9 (legacy .txt format) & 10 (optional captions/SEO) for JSON batch runs
-    style_guide = re.sub(
-        r"\n---\s*\n+## 9\.[\s\S]*?(?=\n---\s*\n+## 11\.)",
-        "",
-        style_guide,
-    )
     parts = [style_guide, "---", STRUCTURED_BATCH_DIRECTIVE]
     extra = (extra_instruction or "").strip()
     if extra:
