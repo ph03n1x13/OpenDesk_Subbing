@@ -302,6 +302,7 @@ class FakeLLMTransport:
     calls: list[dict[str, Any]] = field(default_factory=list)
     _queued_errors: list[tuple[str, str | None, int, str]] = field(default_factory=list)
     _queued_outputs: deque[str] = field(default_factory=deque)
+    _queued_payloads: list[tuple[str, str | None, dict[str, Any]]] = field(default_factory=list)
     _responder: Callable[[str, str, str], str] = _default_story_responder
 
     def queue_http_error(
@@ -318,6 +319,16 @@ class FakeLLMTransport:
     def queue_raw_output(self, raw_text: str) -> None:
         """Return `raw_text` on the next successful LLM call instead of the default responder."""
         self._queued_outputs.append(raw_text)
+
+    def queue_raw_payload(
+        self,
+        provider: str,
+        payload: dict[str, Any],
+        *,
+        model: str | None = None,
+    ) -> None:
+        """Return a custom JSON response envelope for the next matching request."""
+        self._queued_payloads.append((provider.lower(), model, payload))
 
     def set_responder(self, fn: Callable[[str, str, str], str]) -> None:
         self._responder = fn
@@ -342,6 +353,8 @@ class FakeLLMTransport:
                 "provider": provider,
                 "model": model,
                 "url": url,
+                "headers": {k.lower(): v for k, v in req.header_items()},
+                "body": body,
                 "system_instruction": system_instruction,
                 "batch_prompt": batch_prompt,
             }
@@ -357,6 +370,11 @@ class FakeLLMTransport:
                     hdrs=None,  # type: ignore[arg-type]
                     fp=io.BytesIO(detail.encode("utf-8")),
                 )
+
+        for idx, (p_prov, p_model, raw_payload) in enumerate(self._queued_payloads):
+            if p_prov == provider and (p_model is None or p_model == model):
+                self._queued_payloads.pop(idx)
+                return _FakeHTTPResponse(status=200, payload=raw_payload)
 
         if self._queued_outputs:
             out_text = self._queued_outputs.popleft()

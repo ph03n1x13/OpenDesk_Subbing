@@ -101,8 +101,15 @@ def _call_gemini(
     """
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{model}:generateContent?key={api_key}"
+        f"{model}:generateContent"
     )
+    gen_cfg: dict[str, Any] = {
+        "temperature": temperature,
+        "maxOutputTokens": max_output_tokens,
+    }
+    if model.startswith("gemini-2.5"):
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
     payload = {
         "systemInstruction": {
             "parts": [{"text": system_instruction}],
@@ -113,15 +120,15 @@ def _call_gemini(
                 "parts": [{"text": batch_prompt}],
             }
         ],
-        "generationConfig": {
-            "temperature": temperature,
-            "maxOutputTokens": max_output_tokens,
-        },
+        "generationConfig": gen_cfg,
     }
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
         method="POST",
     )
     ctx = ssl.create_default_context()
@@ -129,15 +136,40 @@ def _call_gemini(
         status = resp.status
         body = json.loads(resp.read().decode("utf-8"))
 
+    block_reason = (body.get("promptFeedback") or {}).get("blockReason")
+    if block_reason:
+        raise RuntimeError(f"Gemini prompt blocked ({block_reason})")
+
     candidates = body.get("candidates") or []
     if not candidates:
         raise RuntimeError(f"Gemini returned empty candidates: {body}")
 
-    parts = candidates[0].get("content", {}).get("parts") or []
-    out_text = "".join(p.get("text", "") for p in parts).strip()
+    cand = candidates[0]
+    finish_reason = str(cand.get("finishReason") or "").upper()
+    if finish_reason in {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}:
+        raise RuntimeError(f"Gemini candidate blocked ({finish_reason})")
+
+    parts = (cand.get("content") or {}).get("parts") or []
+    out_text = "".join(
+        (p.get("text") or "")
+        for p in parts
+        if isinstance(p, dict) and not p.get("thought")
+    ).strip()
+
+    if finish_reason == "MAX_TOKENS":
+        if "<<<OUT_END" not in out_text:
+            raise RuntimeError("Gemini output truncated before <<<OUT_END>>> (MAX_TOKENS)")
+        log_event(
+            "LLM_TRUNCATED",
+            f"gemini/{model} hit MAX_TOKENS; attempting partial batch recovery.",
+            also_print=True,
+        )
+
     usage = body.get("usageMetadata") or {}
     in_tok = int(usage.get("promptTokenCount") or _estimate_tokens(system_instruction + " " + batch_prompt))
-    out_tok = int(usage.get("candidatesTokenCount") or _estimate_tokens(out_text))
+    cand_tok = int(usage.get("candidatesTokenCount") or 0)
+    thought_tok = int(usage.get("thoughtsTokenCount") or 0)
+    out_tok = (cand_tok + thought_tok) or _estimate_tokens(out_text)
     return out_text, status, in_tok, out_tok
 
 
@@ -181,11 +213,36 @@ def _call_openrouter(
         status = resp.status
         body = json.loads(resp.read().decode("utf-8"))
 
+    if body.get("error"):
+        raise RuntimeError(f"OpenRouter API error: {body['error']}")
+
     choices = body.get("choices") or []
     if not choices:
         raise RuntimeError(f"OpenRouter returned empty choices: {body}")
 
-    out_text = (choices[0].get("message", {}).get("content") or "").strip()
+    choice = choices[0]
+    finish_reason = str(choice.get("finish_reason") or "").lower()
+    if finish_reason in {"content_filter", "safety"}:
+        raise RuntimeError(f"OpenRouter response blocked ({finish_reason})")
+
+    raw_content = (choice.get("message") or {}).get("content")
+    if isinstance(raw_content, list):
+        out_text = "".join(
+            (chunk.get("text") or "") if isinstance(chunk, dict) else str(chunk)
+            for chunk in raw_content
+        ).strip()
+    else:
+        out_text = str(raw_content or "").strip()
+
+    if finish_reason == "length":
+        if "<<<OUT_END" not in out_text:
+            raise RuntimeError("OpenRouter output truncated before <<<OUT_END>>> (length)")
+        log_event(
+            "LLM_TRUNCATED",
+            f"openrouter/{model} hit length limit; attempting partial batch recovery.",
+            also_print=True,
+        )
+
     usage = body.get("usage") or {}
     in_tok = int(usage.get("prompt_tokens") or _estimate_tokens(system_instruction + " " + batch_prompt))
     out_tok = int(usage.get("completion_tokens") or _estimate_tokens(out_text))
@@ -287,6 +344,11 @@ def run_single_shot_batch(
                     err_detail = http_err.read().decode("utf-8", errors="replace")[:300]
                 except Exception:
                     err_detail = str(http_err)
+                finally:
+                    try:
+                        http_err.close()
+                    except Exception:
+                        pass
                 last_error = f"HTTP {http_err.code} from {provider}/{model}: {err_detail}"
 
                 log_event(

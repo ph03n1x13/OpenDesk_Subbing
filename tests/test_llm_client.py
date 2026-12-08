@@ -103,6 +103,109 @@ class LLMClientTests(unittest.TestCase):
         self.assertFalse(res.success)
         self.assertEqual(res.provider, "none")
 
+    def test_gemini_uses_header_auth_sets_thinking_budget_and_filters_thought_parts(self) -> None:
+        transport = FakeLLMTransport()
+        transport.queue_raw_payload(
+            "gemini",
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "internal thought...", "thought": True},
+                                {"text": None},
+                                {"text": "<<<OUT_START | id: 01>>>\nHeadline\n<<<OUT_END | id: 01>>>"},
+                            ]
+                        },
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 50,
+                    "thoughtsTokenCount": 25,
+                },
+            },
+            model="gemini-2.5-flash",
+        )
+        with patch("pipeline.llm_client.urllib.request.urlopen", side_effect=transport.urlopen):
+            res = run_single_shot_batch(
+                "<<<PR_START | id: 01 | ticket: PR-1>>>\ntest\n<<<PR_END | id: 01>>>",
+                llm_cfg=DEFAULT_CONFIG["llm_providers"],
+                secrets=_secrets(),
+            )
+        self.assertTrue(res.success)
+        self.assertNotIn("key=", transport.calls[0]["url"])
+        self.assertEqual(transport.calls[0]["headers"].get("x-goog-api-key"), "gemini-test-key")
+        self.assertEqual(transport.calls[0]["body"]["generationConfig"].get("thinkingConfig"), {"thinkingBudget": 0})
+        self.assertNotIn("internal thought", res.output_text)
+        self.assertEqual(res.est_output_tokens, 75)
+
+    def test_safety_block_truncation_and_openrouter_error_failover(self) -> None:
+        transport = FakeLLMTransport()
+        transport.queue_raw_payload(
+            "gemini",
+            {"promptFeedback": {"blockReason": "SAFETY"}},
+            model="gemini-2.5-flash",
+        )
+        transport.queue_raw_payload(
+            "gemini",
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": "<<<OUT_START | id: 01>>>\nHalf"}]}, "finishReason": "MAX_TOKENS"}
+                ]
+            },
+            model="gemini-2.5-flash",
+        )
+        transport.queue_raw_payload(
+            "gemini",
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": "<<<OUT_START | id: 01>>>\nComplete\n<<<OUT_END | id: 01>>>"}]}, "finishReason": "STOP"}
+                ]
+            },
+            model="gemini-2.5-flash-lite",
+        )
+        with (
+            patch("pipeline.llm_client.urllib.request.urlopen", side_effect=transport.urlopen),
+            patch("pipeline.llm_client.time.sleep"),
+        ):
+            res = run_single_shot_batch(
+                "<<<PR_START | id: 01 | ticket: PR-1>>>\ntest\n<<<PR_END | id: 01>>>",
+                llm_cfg=DEFAULT_CONFIG["llm_providers"],
+                secrets=_secrets(),
+            )
+        self.assertTrue(res.success)
+        self.assertEqual(res.model, "gemini-2.5-flash-lite")
+
+        # OpenRouter HTTP 200 error envelope + list-typed content fallback
+        transport2 = FakeLLMTransport()
+        transport2.queue_raw_payload("openrouter", {"error": {"message": "upstream busy"}})
+        transport2.queue_raw_payload(
+            "openrouter",
+            {
+                "choices": [
+                    {
+                        "message": {"content": [{"type": "text", "text": "<<<OUT_START | id: 01>>>\nList OK\n<<<OUT_END | id: 01>>>"}]},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+            },
+        )
+        cfg_or = {"model_chain": [{"provider": "openrouter", "model": "openrouter/free"}], "max_retries_per_model": 2}
+        with (
+            patch("pipeline.llm_client.urllib.request.urlopen", side_effect=transport2.urlopen),
+            patch("pipeline.llm_client.time.sleep"),
+        ):
+            res_or = run_single_shot_batch(
+                "<<<PR_START | id: 01 | ticket: PR-1>>>\ntest\n<<<PR_END | id: 01>>>",
+                llm_cfg=cfg_or,
+                secrets=_secrets(),
+            )
+        self.assertTrue(res_or.success)
+        self.assertIn("List OK", res_or.output_text)
+
 
 if __name__ == "__main__":
     unittest.main()
