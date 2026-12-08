@@ -330,10 +330,9 @@ class ArchiveLedger:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        """Open a WAL-enabled SQLite connection, commit on success, and always close cleanly."""
+        """Open a SQLite connection with foreign keys enabled, commit on success, and close cleanly."""
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         try:
             yield conn
@@ -346,6 +345,7 @@ class ArchiveLedger:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS daily_counters (
@@ -529,7 +529,8 @@ class ArchiveLedger:
             # Gate 3: Exact file byte SHA-256 or exact normalized text SHA-256
             exact_row = conn.execute(
                 """
-                SELECT * FROM pr_records
+                SELECT ticket_id, seq_num, status, unedited_dir, output_dir, output_docx_path
+                FROM pr_records
                 WHERE (file_sha256 = ? OR norm_text_sha256 = ?)
                   AND status IN ('READY_FOR_BATCH', 'PACKAGED')
                 ORDER BY queued_at ASC LIMIT 1;
@@ -558,7 +559,10 @@ class ArchiveLedger:
             # Fetch recent active PRs for Gate 4A (Shingles) and Gate 4B (Event Anchors)
             recent_rows = conn.execute(
                 """
-                SELECT * FROM pr_records
+                SELECT ticket_id, day_date, seq_num, status, subject,
+                       shingles_json, anchors_json,
+                       unedited_dir, output_dir, output_docx_path
+                FROM pr_records
                 WHERE day_date >= ?
                   AND status IN ('READY_FOR_BATCH', 'PACKAGED')
                 ORDER BY queued_at ASC;

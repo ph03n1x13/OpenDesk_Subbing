@@ -164,6 +164,75 @@ class LedgerTests(unittest.TestCase):
                 summary = ledger.get_status_summary()
                 self.assertEqual(summary["packaged_today"], 1)
 
+    def test_wal_pragma_persists_without_per_connect_reset_and_dedup_fields_populated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with use_workspace_root(Path(tmp)) as paths:
+                ensure_workspace_Skeleton()
+                ledger = ArchiveLedger()
+
+                with ledger._connect() as conn:
+                    mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+                    fk = conn.execute("PRAGMA foreign_keys;").fetchone()[0]
+                self.assertEqual(mode.lower(), "wal")
+                self.assertEqual(int(fk), 1)
+
+                today = datetime.date.today().isoformat()
+                pr_a = (
+                    "Apex Green Bank PLC and SolarGrid Bangladesh Limited signed a deal "
+                    "on 26 November in Dhaka for Tk 5,000 crore across 14 zones at 7 per cent."
+                )
+                pr_a_rewrap = f"PRESS RELEASE\n\n{pr_a}"
+                pr_b = (
+                    "SolarGrid Bangladesh Limited partnered with Apex Green Bank PLC in Dhaka "
+                    "on 26 November for Tk 5,000 crore across 14 zones at 7 per cent interest."
+                )
+                u_dir = paths.unedited_dir / "PR-WAL-001"
+                ledger.register_ready_pr(
+                    ticket_id="PR-WAL-001",
+                    day_date=today,
+                    seq_num=1,
+                    sender="editor@newsroom.org",
+                    subject="Apex signs solar deal",
+                    primary_filename="A.docx",
+                    detected_language="en",
+                    word_count=26,
+                    file_sha256="sha-wal-a",
+                    norm_text_sha256="norm-wal-a",
+                    shingles=compute_shingles(pr_a),
+                    anchors=extract_event_anchors(pr_a),
+                    unedited_dir=u_dir,
+                    saved_photos=[],
+                )
+
+                # Gate 3
+                d3, _, _, _ = ledger.evaluate_duplication(
+                    file_sha256="sha-wal-a",
+                    extracted_text="ignored",
+                    dedup_cfg={},
+                )
+                self.assertEqual(d3.kind, "EXACT_OR_FORMAT_DUP")
+                self.assertEqual(d3.matched_ticket_id, "PR-WAL-001")
+                self.assertEqual(d3.matched_seq_num, 1)
+                self.assertEqual(d3.matched_unedited_dir, str(u_dir))
+
+                # Gate 4A
+                d4a, _, _, _ = ledger.evaluate_duplication(
+                    file_sha256="sha-wal-c",
+                    extracted_text=pr_a_rewrap,
+                    dedup_cfg={},
+                )
+                self.assertEqual(d4a.kind, "EXACT_OR_FORMAT_DUP")
+                self.assertEqual(d4a.matched_ticket_id, "PR-WAL-001")
+
+                # Gate 4B
+                d4b, _, _, _ = ledger.evaluate_duplication(
+                    file_sha256="sha-wal-b",
+                    extracted_text=pr_b,
+                    dedup_cfg={},
+                )
+                self.assertEqual(d4b.kind, "SAME_EVENT_DIFF_ANGLE")
+                self.assertIn("Apex signs solar deal", d4b.reason)
+
 
 if __name__ == "__main__":
     unittest.main()
