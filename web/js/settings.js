@@ -111,8 +111,29 @@ export async function renderSettingsView(
     let prefs = loadAppearance();
     const wrap = el("div", { className: "settings-form" });
 
-    // Live editorial preview
+    // Live editorial preview (sticky on desktop so changes stay visible while adjusting controls)
     const previewMetaRight = el("span", { className: "mono-meta" });
+    const previewArticle = el(
+      "div",
+      { className: "preview-article" },
+      el("h3", {
+        className: "preview-headline",
+        textContent: "Apex Green Bank signs Tk5,000 crore solar financing pact",
+      }),
+      el("p", {
+        className: "preview-subhead",
+        textContent: "Programme covers 120 export-oriented factories across four industrial belts",
+      }),
+      el("p", {
+        className: "preview-body",
+        textContent:
+          "DHAKA — Apex Green Bank PLC and SolarGrid Ltd signed a Tk5,000 crore clean-energy financing agreement at Pan Pacific Sonargaon on 26 November to expand rooftop solar generation across Bangladesh, said a press release.",
+      }),
+      el("p", {
+        className: "preview-bn",
+        textContent: "যাচাই: মোঃ শফিকুল ইসলাম (যুগ্ম সচিব) · ১২৫টি কারখানা",
+      })
+    );
     const previewCard = el(
       "div",
       { className: "appearance-preview", "aria-label": "Live editorial typography preview" },
@@ -122,28 +143,9 @@ export async function renderSettingsView(
         el("span", { className: "mono-meta", textContent: "PR-20261209-012 · EN · Live Preview" }),
         previewMetaRight
       ),
-      el(
-        "div",
-        { className: "preview-article" },
-        el("h3", {
-          className: "preview-headline",
-          textContent: "Apex Green Bank signs Tk5,000 crore solar financing pact",
-        }),
-        el("p", {
-          className: "preview-subhead",
-          textContent: "Programme covers 120 export-oriented factories across four industrial belts",
-        }),
-        el("p", {
-          className: "preview-body",
-          textContent:
-            "DHAKA — Apex Green Bank PLC and SolarGrid Ltd signed a Tk5,000 crore clean-energy financing agreement at Pan Pacific Sonargaon on 26 November to expand rooftop solar generation across Bangladesh, said a press release.",
-        }),
-        el("p", {
-          className: "preview-bn",
-          textContent: "যাচাই: মোঃ শফিকুল ইসলাম (যুগ্ম সচিব) · ১২৫টি কারখানা",
-        })
-      )
+      previewArticle
     );
+    const previewSticky = el("div", { className: "appearance-preview-sticky" }, previewCard);
 
     // 1. Color Scheme Picker
     const schemeCards = new Map();
@@ -387,6 +389,7 @@ export async function renderSettingsView(
       const schemeMeta = getSchemeMeta(prefs.scheme);
       const fontMeta = getFontPreset(prefs.font);
       previewMetaRight.textContent = `${schemeMeta.name} · ${fontMeta.name} · ${prefs.copySize}px / ${prefs.lineHeight.toFixed(2)}`;
+      previewArticle.classList.toggle("is-full-measure", prefs.measure === "full");
 
       for (const [id, node] of schemeCards) {
         const active = id === prefs.scheme;
@@ -439,7 +442,7 @@ export async function renderSettingsView(
     window.addEventListener("opendesk:appearance-changed", onExternalAppearance);
 
     wrap.append(
-      previewCard,
+      previewSticky,
       el(
         "div",
         { className: "appearance-section" },

@@ -157,10 +157,10 @@ export const FONT_PRESETS = Object.freeze([
 ]);
 
 export const TRACKING_OPTIONS = Object.freeze([
-  { id: "tight", label: "Tight", value: "-0.012em" },
+  { id: "tight", label: "Tight", value: "-0.015em" },
   { id: "normal", label: "Normal", value: "0em" },
-  { id: "relaxed", label: "Relaxed", value: "0.015em" },
-  { id: "wide", label: "Wide", value: "0.03em" },
+  { id: "relaxed", label: "Relaxed", value: "0.02em" },
+  { id: "wide", label: "Wide", value: "0.045em" },
 ]);
 
 export const DENSITY_OPTIONS = Object.freeze([
@@ -170,10 +170,10 @@ export const DENSITY_OPTIONS = Object.freeze([
 ]);
 
 export const MEASURE_OPTIONS = Object.freeze([
-  { id: "narrow", label: "60ch", value: "60ch" },
-  { id: "editorial", label: "70ch", value: "70ch" },
-  { id: "wide", label: "84ch", value: "84ch" },
-  { id: "full", label: "Full", value: "100%" },
+  { id: "narrow", label: "60ch", value: "60ch", splitMax: "1120px" },
+  { id: "editorial", label: "70ch", value: "70ch", splitMax: "1360px" },
+  { id: "wide", label: "84ch", value: "84ch", splitMax: "1580px" },
+  { id: "full", label: "Full", value: "100%", splitMax: "100%" },
 ]);
 
 const SCHEME_MAP = new Map(COLOR_SCHEMES.map((s) => [s.id, s]));
@@ -286,10 +286,18 @@ export function applyAppearance(patchOrFull = {}, { persist = true, suppressTran
   root.dataset.font = next.font;
   root.dataset.density = next.density;
 
+  const uiSize = Math.round(clamp(next.copySize * 0.88, 13, 18, 15) * 2) / 2;
+  const uiSm = Math.round(clamp(next.copySize * 0.8, 12, 16, 13.5) * 2) / 2;
+  const uiXs = Math.round(clamp(next.copySize * 0.72, 11, 14.5, 12) * 2) / 2;
+
   root.style.setProperty("--copy-size", `${next.copySize}px`);
+  root.style.setProperty("--ui-size", `${uiSize}px`);
+  root.style.setProperty("--ui-sm", `${uiSm}px`);
+  root.style.setProperty("--ui-xs", `${uiXs}px`);
   root.style.setProperty("--copy-leading", String(next.lineHeight.toFixed(2)));
   root.style.setProperty("--copy-tracking", tracking.value);
   root.style.setProperty("--copy-measure", measure.value);
+  root.style.setProperty("--split-max-w", measure.splitMax);
   root.style.setProperty("--font-ui", fontPreset.uiStack);
   root.style.setProperty("--font-copy", fontPreset.copyStack);
   root.style.setProperty("--font-headline", fontPreset.headlineStack);

@@ -13,8 +13,9 @@
         var darkSchemes = { ink: 1, slate: 1 };
         var validSchemes = { paper: 1, broadsheet: 1, nordic: 1, ink: 1, slate: 1, contrast: 1 };
         var validDensities = { compact: 1, comfortable: 1, spacious: 1 };
-        var trackingMap = { tight: "-0.012em", normal: "0em", relaxed: "0.015em", wide: "0.03em" };
+        var trackingMap = { tight: "-0.015em", normal: "0em", relaxed: "0.02em", wide: "0.045em" };
         var measureMap = { narrow: "60ch", editorial: "70ch", wide: "84ch", full: "100%" };
+        var splitMaxMap = { narrow: "1120px", editorial: "1360px", wide: "1580px", full: "100%" };
         var raw = localStorage.getItem("opendesk_appearance_v1");
         var cfg = raw ? JSON.parse(raw) : null;
         var scheme = cfg && validSchemes[cfg.scheme]
@@ -26,7 +27,13 @@
         if (cfg && validDensities[cfg.density]) root.dataset.density = cfg.density;
         if (cfg && Number.isFinite(Number(cfg.copySize))) {
           var sz = Math.min(22, Math.max(14, Math.round(Number(cfg.copySize))));
+          var uiSz = Math.round(Math.min(18, Math.max(13, sz * 0.88)) * 2) / 2;
+          var uiSm = Math.round(Math.min(16, Math.max(12, sz * 0.8)) * 2) / 2;
+          var uiXs = Math.round(Math.min(14.5, Math.max(11, sz * 0.72)) * 2) / 2;
           root.style.setProperty("--copy-size", sz + "px");
+          root.style.setProperty("--ui-size", uiSz + "px");
+          root.style.setProperty("--ui-sm", uiSm + "px");
+          root.style.setProperty("--ui-xs", uiXs + "px");
         }
         if (cfg && Number.isFinite(Number(cfg.lineHeight))) {
           var lh = Math.min(2.15, Math.max(1.45, Number(cfg.lineHeight)));
@@ -37,6 +44,7 @@
         }
         if (cfg && measureMap[cfg.measure]) {
           root.style.setProperty("--copy-measure", measureMap[cfg.measure]);
+          root.style.setProperty("--split-max-w", splitMaxMap[cfg.measure]);
         }
       } catch (_) {}
     })();
