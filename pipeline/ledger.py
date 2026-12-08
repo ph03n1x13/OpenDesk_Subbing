@@ -103,7 +103,11 @@ def normalize_for_shingles(text: str) -> list[str]:
     return [tok for tok in cleaned.split() if tok]
 
 
-def compute_shingles(text: str, k: int = 4, max_shingles: int = 500) -> list[str]:
+DEFAULT_MAX_SHINGLES = 500
+MAX_UINT64_HEX = "ffffffffffffffff"
+
+
+def compute_shingles(text: str, k: int = 4, max_shingles: int = DEFAULT_MAX_SHINGLES) -> list[str]:
     """
     Compute deterministic 64-bit `blake2b` hex hashes of sliding `k`-word phrases.
     If a very long PR has more than `max_shingles`, keeps the smallest `max_shingles`
@@ -126,21 +130,28 @@ def compute_shingles(text: str, k: int = 4, max_shingles: int = 500) -> list[str
     return sorted_hashes[:max_shingles]
 
 
-def shingle_containment(shingles_a: list[str], shingles_b: list[str]) -> float:
+def shingle_containment(
+    shingles_a: list[str],
+    shingles_b: list[str],
+    *,
+    max_shingles: int = DEFAULT_MAX_SHINGLES,
+) -> float:
     """
-    Return containment overlap `|A ∩ B| / min(|A|, |B|)`.
-    Why containment instead of pure Jaccard? If `C.pdf` includes extra letterhead
-    text or an extra appendix table around `A.docx`'s body, `min(|A|, |B|)` still
-    yields ~0.95+ overlap!
+    Return unbiased bottom-k containment overlap `|A_sub ∩ B_sub| / min(|A_sub|, |B_sub|)`
+    by restricting both sketches to their common hash-space prefix `[0, min(bound_a, bound_b)]`.
     """
     if not shingles_a or not shingles_b:
         return 0.0
-    set_a = set(shingles_a)
-    set_b = set(shingles_b)
-    denom = min(len(set_a), len(set_b))
+    bound_a = max(shingles_a) if len(shingles_a) >= max_shingles else MAX_UINT64_HEX
+    bound_b = max(shingles_b) if len(shingles_b) >= max_shingles else MAX_UINT64_HEX
+    common_bound = min(bound_a, bound_b)
+
+    sub_a = {h for h in shingles_a if h <= common_bound}
+    sub_b = {h for h in shingles_b if h <= common_bound}
+    denom = min(len(sub_a), len(sub_b))
     if denom == 0:
         return 0.0
-    return len(set_a & set_b) / denom
+    return len(sub_a & sub_b) / denom
 
 
 def extract_event_anchors(text: str) -> dict[str, list[str]]:
