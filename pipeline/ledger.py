@@ -442,18 +442,63 @@ class ArchiveLedger:
         return f"PR-{compact_day}-{seq:03d}", seq, day
 
     # ---------------- Gate 1 & Gate 2 (Email Identity) ----------------
-    def is_email_seen(self, imap_key: str, message_id: str | None) -> bool:
+    def get_seen_imap_keys(
+        self,
+        prefix: str,
+        *,
+        allowed_senders: set[str] | None = None,
+    ) -> set[str]:
+        """
+        Return `imap_key` values already recorded for `prefix` (`<folder>:<uidvalidity>:`).
+        Excludes `NON_WHITELIST` rows whose sender is now present in `allowed_senders`
+        so newly whitelisted senders are automatically picked up on the next poll.
+        """
+        with self._connect() as conn:
+            if prefix:
+                upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+                rows = conn.execute(
+                    """
+                    SELECT imap_key, sender, disposition
+                    FROM seen_emails
+                    WHERE imap_key >= ? AND imap_key < ?;
+                    """,
+                    (prefix, upper),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT imap_key, sender, disposition FROM seen_emails;"
+                ).fetchall()
+
+        seen: set[str] = set()
+        for row in rows:
+            if (
+                row["disposition"] == "NON_WHITELIST"
+                and allowed_senders is not None
+                and (row["sender"] or "").lower() in allowed_senders
+            ):
+                continue
+            seen.add(row["imap_key"])
+        return seen
+
+    def is_email_seen(
+        self,
+        imap_key: str,
+        message_id: str | None,
+        *,
+        ignore_non_whitelist: bool = False,
+    ) -> bool:
         """Return True if either `imap_key` (Gate 1) or `Message-ID` (Gate 2) was already handled."""
+        extra = " AND disposition != 'NON_WHITELIST'" if ignore_non_whitelist else ""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM seen_emails WHERE imap_key = ? LIMIT 1;",
+                f"SELECT 1 FROM seen_emails WHERE imap_key = ?{extra} LIMIT 1;",
                 (imap_key,),
             ).fetchone()
             if row:
                 return True
             if message_id and message_id.strip():
                 row2 = conn.execute(
-                    "SELECT 1 FROM seen_emails WHERE message_id = ? LIMIT 1;",
+                    f"SELECT 1 FROM seen_emails WHERE message_id = ?{extra} LIMIT 1;",
                     (message_id.strip(),),
                 ).fetchone()
                 if row2:
@@ -472,14 +517,25 @@ class ArchiveLedger:
         disposition: str,
         pr_ticket_id: str | None = None,
     ) -> None:
-        """Record an email's final intake disposition so it is never fetched again."""
+        """Record an email's final intake disposition (or promote a cached NON_WHITELIST row)."""
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO seen_emails (
+                INSERT INTO seen_emails (
                     imap_key, message_id, sender, forwarded_from, subject,
                     received_at, disposition, pr_ticket_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(imap_key) DO UPDATE SET
+                    message_id     = excluded.message_id,
+                    sender         = excluded.sender,
+                    forwarded_from = excluded.forwarded_from,
+                    subject        = excluded.subject,
+                    received_at    = excluded.received_at,
+                    disposition    = excluded.disposition,
+                    pr_ticket_id   = excluded.pr_ticket_id,
+                    created_at     = excluded.created_at
+                WHERE seen_emails.disposition = 'NON_WHITELIST'
+                  AND excluded.disposition != 'NON_WHITELIST';
                 """,
                 (
                     imap_key,

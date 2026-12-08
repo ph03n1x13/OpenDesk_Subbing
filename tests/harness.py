@@ -174,6 +174,7 @@ class FakeIMAPMailbox:
         self.messages: list[_StoredMessage] = []
         self.selected_readonly: list[bool] = []
         self.fetch_queries: list[str] = []
+        self.fetch_calls: list[tuple[list[str], str]] = []
         self.moved_uids: dict[str, list[str]] = {}
         self.expunged = False
         self.uid_expunged: list[str] = []
@@ -218,13 +219,18 @@ class _FakeIMAPClient:
             return "OK", [uids]
         if cmd == "FETCH":
             uid_str = args[0].decode("ascii") if isinstance(args[0], bytes) else str(args[0])
+            req_uids = [u.strip() for u in uid_str.split(",") if u.strip()]
             query = str(args[1])
             self.mailbox.fetch_queries.append(query)
-            msg = next((m for m in self.mailbox.messages if m.uid == uid_str), None)
-            if msg is None:
-                return "OK", []
-            payload = msg.header_bytes if "HEADER" in query.upper() else msg.raw_bytes
-            return "OK", [(f"{uid_str} ({query})".encode("ascii"), payload), b")"]
+            self.mailbox.fetch_calls.append((req_uids, query))
+            is_hdr = "HEADER" in query.upper()
+            out_items: list[Any] = []
+            for idx, msg in enumerate(self.mailbox.messages, start=1):
+                if msg.uid in req_uids:
+                    payload = msg.header_bytes if is_hdr else msg.raw_bytes
+                    out_items.append((f"{idx} (UID {msg.uid} {query})".encode("ascii"), payload))
+                    out_items.append(b")")
+            return "OK", out_items
         if cmd == "COPY":
             uid_str = args[0].decode("ascii") if isinstance(args[0], bytes) else str(args[0])
             dest = str(args[1]).strip('"')

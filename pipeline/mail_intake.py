@@ -77,6 +77,8 @@ FORWARDED_FROM_RE = re.compile(
 _ANGLE_ADDR_RE = re.compile(r"<([^<>\s@]+@[^<>\s@]+)>")
 _BARE_ADDR_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
 IMAP_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+HEADER_FETCH_BATCH_SIZE = 50
+UID_IN_FETCH_RE = re.compile(rb"\bUID\s+(\d+)\b", re.IGNORECASE)
 
 
 def _format_imap_date(d: datetime.date) -> str:
@@ -92,6 +94,24 @@ def _first_fetch_payload(data: Any) -> bytes | None:
         if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
             return bytes(item[1])
     return None
+
+
+def _parse_batched_header_fetch(h_data: Any) -> dict[str, bytes]:
+    """Map UID strings to raw header bytes from a batched IMAP `(UID BODY.PEEK[HEADER...])` reply."""
+    out: dict[str, bytes] = {}
+    if not h_data:
+        return out
+    for item in h_data:
+        if (
+            isinstance(item, tuple)
+            and len(item) >= 2
+            and isinstance(item[0], (bytes, bytearray))
+            and isinstance(item[1], (bytes, bytearray))
+        ):
+            m = UID_IN_FETCH_RE.search(bytes(item[0]))
+            if m:
+                out[m.group(1).decode("ascii", errors="ignore")] = bytes(item[1])
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -728,178 +748,210 @@ def poll_mailbox(
             )
             return accepted_count
         uids = data[0].split() if (data and data[0]) else []
+        key_prefix = f"{folder}:{uidvalidity}:"
+        seen_keys = ledger.get_seen_imap_keys(key_prefix, allowed_senders=allowed_senders)
+        unseen_uids = [
+            uid_b
+            for uid_b in uids
+            if f"{key_prefix}{uid_b.decode('ascii', errors='ignore')}" not in seen_keys
+        ]
 
-        for uid_bytes in uids:
-            uid_str = uid_bytes.decode("ascii", errors="ignore")
-            imap_key = f"{folder}:{uidvalidity}:{uid_str}"
-
-            # Fast local check before any network header fetch
-            if ledger.is_email_seen(imap_key, None):
-                continue
-
-            # Step 1: Lightweight Header Peek (`0` attachment download cost)
+        for idx in range(0, len(unseen_uids), HEADER_FETCH_BATCH_SIZE):
+            chunk = unseen_uids[idx : idx + HEADER_FETCH_BATCH_SIZE]
+            # Step 1: Batched Lightweight Header Peek (`0` attachment download cost)
             h_status, h_data = imap.uid(
                 "FETCH",
-                uid_bytes,
-                "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
+                b",".join(chunk),
+                "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
             )
-            hdr_payload = _first_fetch_payload(h_data) if h_status == "OK" else None
-            if hdr_payload is None:
-                continue
-
-            hdr_msg = email.message_from_bytes(hdr_payload, policy=email.policy.default)
-            msg_id = decode_mime_header(str(hdr_msg.get("Message-ID") or ""))
-            outer_sender = _extract_sender_from_header(hdr_msg)
-            subject = decode_mime_header(str(hdr_msg.get("Subject") or ""))
-            date_hdr = decode_mime_header(str(hdr_msg.get("Date") or "")) or now_iso()
-
-            if ledger.is_email_seen(imap_key, msg_id):
-                continue
-
-            # Enforce strict sender whitelist before downloading full MIME body!
-            if outer_sender not in allowed_senders:
-                continue
-
-            # Quick outer blacklist check before downloading full body
-            blocked, block_reason = is_blacklisted(
-                outer_sender=outer_sender,
-                forwarded_sender=None,
-                subject=subject,
-                filtering_cfg=filt_cfg,
-            )
-            if blocked:
-                ledger.record_seen_email(
-                    imap_key=imap_key,
-                    message_id=msg_id,
-                    sender=outer_sender,
-                    forwarded_from=None,
-                    subject=subject,
-                    received_at=date_hdr,
-                    disposition="BLOCKED",
+            if h_status != "OK":
+                log_event(
+                    "IMAP_HEADER_FETCH_ERR",
+                    f"Batched header FETCH failed for {len(chunk)} UID(s) (status={h_status!r})",
                 )
-                log_event("MAIL_BLOCKED", f"{outer_sender} | {block_reason} | {subject}")
                 continue
+            headers_by_uid = _parse_batched_header_fetch(h_data)
 
-            # Step 2: Download full `BODY.PEEK[]` (never flips \Seen unread flag!)
-            f_status, f_data = imap.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
-            full_payload = _first_fetch_payload(f_data) if f_status == "OK" else None
-            if full_payload is None:
-                continue
+            for uid_bytes in chunk:
+                uid_str = uid_bytes.decode("ascii", errors="ignore")
+                imap_key = f"{key_prefix}{uid_str}"
+                hdr_payload = headers_by_uid.get(uid_str)
+                if hdr_payload is None:
+                    continue
 
-            full_msg = email.message_from_bytes(full_payload)
-            body_text, raw_html = extract_email_body(full_msg)
+                hdr_msg = email.message_from_bytes(hdr_payload, policy=email.policy.default)
+                msg_id = decode_mime_header(str(hdr_msg.get("Message-ID") or ""))
+                outer_sender = _extract_sender_from_header(hdr_msg)
+                subject = decode_mime_header(str(hdr_msg.get("Subject") or ""))
+                date_hdr = decode_mime_header(str(hdr_msg.get("Date") or "")) or now_iso()
 
-            # Inspect inner `Fwd:` original sender if enabled
-            forwarded_sender: str | None = None
-            if bool(filt_cfg.get("inspect_forwarded_headers", True)) and body_text:
-                fwd_match = FORWARDED_FROM_RE.search(body_text[:2500])
-                if fwd_match:
-                    parsed_fwd = extract_email_addr(fwd_match.group(1))
-                    forwarded_sender = parsed_fwd or None
+                if ledger.is_email_seen(imap_key, msg_id, ignore_non_whitelist=True):
+                    ledger.record_seen_email(
+                        imap_key=imap_key,
+                        message_id=msg_id,
+                        sender=outer_sender or "unknown",
+                        forwarded_from=None,
+                        subject=subject,
+                        received_at=date_hdr,
+                        disposition="SKIPPED_DUP",
+                    )
+                    seen_keys.add(imap_key)
+                    continue
 
-            if forwarded_sender:
-                blocked_inner, inner_reason = is_blacklisted(
-                    outer_sender=outer_sender,
-                    forwarded_sender=forwarded_sender,
-                    subject=subject,
-                    filtering_cfg=filt_cfg,
-                )
-                if blocked_inner:
+                # Enforce strict sender whitelist before downloading full MIME body!
+                if outer_sender not in allowed_senders:
                     ledger.record_seen_email(
                         imap_key=imap_key,
                         message_id=msg_id,
                         sender=outer_sender,
-                        forwarded_from=forwarded_sender,
+                        forwarded_from=None,
+                        subject=subject,
+                        received_at=date_hdr,
+                        disposition="NON_WHITELIST",
+                    )
+                    seen_keys.add(imap_key)
+                    continue
+
+                # Quick outer blacklist check before downloading full body
+                blocked, block_reason = is_blacklisted(
+                    outer_sender=outer_sender,
+                    forwarded_sender=None,
+                    subject=subject,
+                    filtering_cfg=filt_cfg,
+                )
+                if blocked:
+                    ledger.record_seen_email(
+                        imap_key=imap_key,
+                        message_id=msg_id,
+                        sender=outer_sender,
+                        forwarded_from=None,
                         subject=subject,
                         received_at=date_hdr,
                         disposition="BLOCKED",
                     )
-                    log_event("FWD_BLOCKED", f"Fwd from {forwarded_sender} | {inner_reason}")
+                    log_event("MAIL_BLOCKED", f"{outer_sender} | {block_reason} | {subject}")
                     continue
 
-            # Step 3: Extract attachments into isolated `.staging_mail/` directory
-            staging_dir = get_paths().staging_mail_dir / f"mail_{uid_str}_{uuid.uuid4().hex[:8]}"
-            staging_docs_dir = staging_dir / "docs"
-            staging_photos_dir = staging_dir / "photos"
-            staging_docs_dir.mkdir(parents=True, exist_ok=True)
-            staging_photos_dir.mkdir(parents=True, exist_ok=True)
-
-            doc_files: list[Path] = []
-            photo_files: list[Path] = []
-            bijoy_skipped_files: list[Path] = []
-
-            for part in full_msg.walk():
-                if part.get_content_maintype() == "multipart":
-                    continue
-                raw_fname = decode_mime_header(part.get_filename())
-                ctype = part.get_content_type().lower()
-
-                # Synthesize filename for unnamed inline image parts if needed
-                if not raw_fname and ctype in ("image/jpeg", "image/png", "image/webp"):
-                    ext_guess = ".jpg" if "jpeg" in ctype else f".{ctype.split('/')[1]}"
-                    raw_fname = f"inline_photo{ext_guess}"
-
-                if not raw_fname:
+                # Step 2: Download full `BODY.PEEK[]` (never flips \Seen unread flag!)
+                f_status, f_data = imap.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
+                full_payload = _first_fetch_payload(f_data) if f_status == "OK" else None
+                if full_payload is None:
                     continue
 
-                clean_fname = safe_filename(raw_fname)
-                ext = Path(clean_fname).suffix.lower()
-                payload = part.get_payload(decode=True)
-                if not payload:
-                    continue
+                full_msg = email.message_from_bytes(full_payload)
+                body_text, raw_html = extract_email_body(full_msg)
 
-                if ext in doc_exts:
-                    # If filename explicitly mentions `bijoy`/`sutonny`, keep a copy ONLY in case
-                    # zero other readable files exist (so `needs_check/` receives it!).
-                    if any(kw in clean_fname.lower() for kw in ("bijoy", "sutonny")):
-                        bj_path = unique_file_path(staging_docs_dir, clean_fname)
-                        atomic_write_bytes(bj_path, payload)
-                        bijoy_skipped_files.append(bj_path)
+                # Inspect inner `Fwd:` original sender if enabled
+                forwarded_sender: str | None = None
+                if bool(filt_cfg.get("inspect_forwarded_headers", True)) and body_text:
+                    fwd_match = FORWARDED_FROM_RE.search(body_text[:2500])
+                    if fwd_match:
+                        parsed_fwd = extract_email_addr(fwd_match.group(1))
+                        forwarded_sender = parsed_fwd or None
+
+                if forwarded_sender:
+                    blocked_inner, inner_reason = is_blacklisted(
+                        outer_sender=outer_sender,
+                        forwarded_sender=forwarded_sender,
+                        subject=subject,
+                        filtering_cfg=filt_cfg,
+                    )
+                    if blocked_inner:
+                        ledger.record_seen_email(
+                            imap_key=imap_key,
+                            message_id=msg_id,
+                            sender=outer_sender,
+                            forwarded_from=forwarded_sender,
+                            subject=subject,
+                            received_at=date_hdr,
+                            disposition="BLOCKED",
+                        )
+                        log_event("FWD_BLOCKED", f"Fwd from {forwarded_sender} | {inner_reason}")
                         continue
 
-                    d_path = unique_file_path(staging_docs_dir, clean_fname)
-                    atomic_write_bytes(d_path, payload)
-                    doc_files.append(d_path)
+                # Step 3: Extract attachments into isolated `.staging_mail/` directory
+                staging_dir = get_paths().staging_mail_dir / f"mail_{uid_str}_{uuid.uuid4().hex[:8]}"
+                staging_docs_dir = staging_dir / "docs"
+                staging_photos_dir = staging_dir / "photos"
+                staging_docs_dir.mkdir(parents=True, exist_ok=True)
+                staging_photos_dir.mkdir(parents=True, exist_ok=True)
 
-                elif ext in img_exts:
-                    disp = (part.get("Content-Disposition") or "").lower()
-                    cid = part.get("Content-ID") or ""
-                    ok_photo, _ = is_valid_press_photo(
-                        filename=clean_fname,
-                        content_disposition=disp,
-                        content_id=cid,
-                        payload=payload,
-                        html_body=raw_html,
-                        intake_cfg=intake_cfg,
-                    )
-                    if ok_photo:
-                        p_path = unique_file_path(staging_photos_dir, clean_fname)
-                        atomic_write_bytes(p_path, payload)
-                        photo_files.append(p_path)
+                doc_files: list[Path] = []
+                photo_files: list[Path] = []
+                bijoy_skipped_files: list[Path] = []
 
-            # If an email ONLY had Bijoy files (zero non-Bijoy docs), pass them so Step B
-            # quarantines the Bijoy file + its photos into `needs_check/`!
-            effective_docs = doc_files if doc_files else bijoy_skipped_files
+                for part in full_msg.walk():
+                    if part.get_content_maintype() == "multipart":
+                        continue
+                    raw_fname = decode_mime_header(part.get_filename())
+                    ctype = part.get_content_type().lower()
 
-            disposition = ingest_staged_email_bundle(
-                imap_key=imap_key,
-                message_id=msg_id,
-                outer_sender=outer_sender,
-                forwarded_sender=forwarded_sender,
-                subject=subject,
-                received_at=date_hdr,
-                body_text=body_text,
-                doc_files=effective_docs,
-                photo_files=photo_files,
-                staging_dir=staging_dir,
-                config=config,
-                ledger=ledger,
-            )
+                    # Synthesize filename for unnamed inline image parts if needed
+                    if not raw_fname and ctype in ("image/jpeg", "image/png", "image/webp"):
+                        ext_guess = ".jpg" if "jpeg" in ctype else f".{ctype.split('/')[1]}"
+                        raw_fname = f"inline_photo{ext_guess}"
 
-            if disposition == "ACCEPTED":
-                accepted_count += 1
-            if move_folder and disposition in ("ACCEPTED", "SKIPPED_DUP", "SAME_EVENT_CHECK", "NEEDS_CHECK"):
-                uids_to_move.append(uid_bytes)
+                    if not raw_fname:
+                        continue
+
+                    clean_fname = safe_filename(raw_fname)
+                    ext = Path(clean_fname).suffix.lower()
+                    payload = part.get_payload(decode=True)
+                    if not payload:
+                        continue
+
+                    if ext in doc_exts:
+                        # If filename explicitly mentions `bijoy`/`sutonny`, keep a copy ONLY in case
+                        # zero other readable files exist (so `needs_check/` receives it!).
+                        if any(kw in clean_fname.lower() for kw in ("bijoy", "sutonny")):
+                            bj_path = unique_file_path(staging_docs_dir, clean_fname)
+                            atomic_write_bytes(bj_path, payload)
+                            bijoy_skipped_files.append(bj_path)
+                            continue
+
+                        d_path = unique_file_path(staging_docs_dir, clean_fname)
+                        atomic_write_bytes(d_path, payload)
+                        doc_files.append(d_path)
+
+                    elif ext in img_exts:
+                        disp = (part.get("Content-Disposition") or "").lower()
+                        cid = part.get("Content-ID") or ""
+                        ok_photo, _ = is_valid_press_photo(
+                            filename=clean_fname,
+                            content_disposition=disp,
+                            content_id=cid,
+                            payload=payload,
+                            html_body=raw_html,
+                            intake_cfg=intake_cfg,
+                        )
+                        if ok_photo:
+                            p_path = unique_file_path(staging_photos_dir, clean_fname)
+                            atomic_write_bytes(p_path, payload)
+                            photo_files.append(p_path)
+
+                # If an email ONLY had Bijoy files (zero non-Bijoy docs), pass them so Step B
+                # quarantines the Bijoy file + its photos into `needs_check/`!
+                effective_docs = doc_files if doc_files else bijoy_skipped_files
+
+                disposition = ingest_staged_email_bundle(
+                    imap_key=imap_key,
+                    message_id=msg_id,
+                    outer_sender=outer_sender,
+                    forwarded_sender=forwarded_sender,
+                    subject=subject,
+                    received_at=date_hdr,
+                    body_text=body_text,
+                    doc_files=effective_docs,
+                    photo_files=photo_files,
+                    staging_dir=staging_dir,
+                    config=config,
+                    ledger=ledger,
+                )
+
+                if disposition == "ACCEPTED":
+                    accepted_count += 1
+                if move_folder and disposition in ("ACCEPTED", "SKIPPED_DUP", "SAME_EVENT_CHECK", "NEEDS_CHECK"):
+                    uids_to_move.append(uid_bytes)
 
         # Optional folder move ONLY when user explicitly sets `leave_untouched_in_inbox = false`
         if move_folder and uids_to_move and not readonly:

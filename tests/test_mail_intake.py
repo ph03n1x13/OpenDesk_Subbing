@@ -235,6 +235,67 @@ class MailIntakeTests(unittest.TestCase):
             assert h2.paths is not None
             self.assertIn("IMAP_UIDPLUS_MISSING", h2.paths.log_file.read_text(encoding="utf-8"))
 
+    def test_batched_header_peek_and_non_whitelist_caching_with_hot_add_recovery(self) -> None:
+        pr1 = (
+            "Rural Electrification Board energized twelve solar sub-stations on 14 September "
+            "2026 costing Tk 420 crore for 80,000 rural consumers."
+        )
+        pr2 = (
+            "Bangladesh Garment Manufacturers Association signed a safety skills agreement "
+            "on 20 September 2026 covering Tk 150 crore across 60 training centres."
+        )
+        pr3 = (
+            "Newly Whitelisted Agency issued a transport corridor update on 25 September 2026 "
+            "allocating Tk 880 crore across five ferry terminals."
+        )
+
+        with PipelineHarness() as h:
+            for idx in range(3):
+                sender = "later@partner.org" if idx == 2 else f"noise{idx}@newsletter.invalid"
+                h.receive_email(
+                    sender=sender,
+                    subject=f"Non-PR digest {idx}",
+                    attachments=[(f"noise_{idx}.docx", make_docx_bytes([pr3]), "application", "vnd.openxmlformats-officedocument.wordprocessingml.document")],
+                    message_id=f"<nonwl-{idx}@mail.invalid>",
+                )
+            h.receive_email(
+                sender="editor@newsroom.org",
+                subject="REB energizes solar sub-stations",
+                attachments=[("reb.docx", make_docx_bytes([pr1]), "application", "vnd.openxmlformats-officedocument.wordprocessingml.document")],
+                message_id="<wl-1@newsroom.org>",
+            )
+            h.receive_email(
+                sender="desk@newsroom.org",
+                subject="BGMEA signs skills pact",
+                attachments=[("bgmea.docx", make_docx_bytes([pr2]), "application", "vnd.openxmlformats-officedocument.wordprocessingml.document")],
+                message_id="<wl-2@newsroom.org>",
+            )
+
+            # Poll 1: 5 unseen emails -> 1 batched header FETCH + 2 body FETCHes
+            h.run_cycle(force_flush=False)
+            hdr_fetches_1 = [c for c in h.mailbox.fetch_calls if "HEADER" in c[1].upper()]
+            body_fetches_1 = [c for c in h.mailbox.fetch_calls if "HEADER" not in c[1].upper()]
+            self.assertEqual(len(hdr_fetches_1), 1)
+            self.assertEqual(hdr_fetches_1[0][0], ["1", "2", "3", "4", "5"])
+            self.assertEqual(len(body_fetches_1), 2)
+            self.assertEqual(h.status()["waiting_in_unedited"], 2)
+
+            # Poll 2 with no new mail: 0 header FETCHes and 0 body FETCHes
+            h.mailbox.fetch_calls.clear()
+            h.run_cycle(force_flush=False)
+            self.assertEqual(h.mailbox.fetch_calls, [])
+
+            # Hot-adding `later@partner.org` picks up its previously NON_WHITELIST UID
+            h.update_config(lambda c: c["filtering"]["allowed_senders"].append("later@partner.org"))
+            h.mailbox.fetch_calls.clear()
+            h.run_cycle(force_flush=False)
+            hdr_fetches_3 = [c for c in h.mailbox.fetch_calls if "HEADER" in c[1].upper()]
+            body_fetches_3 = [c for c in h.mailbox.fetch_calls if "HEADER" not in c[1].upper()]
+            self.assertEqual(len(hdr_fetches_3), 1)
+            self.assertEqual(hdr_fetches_3[0][0], ["3"])
+            self.assertEqual(len(body_fetches_3), 1)
+            self.assertEqual(h.status()["waiting_in_unedited"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
