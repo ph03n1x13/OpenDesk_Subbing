@@ -176,6 +176,8 @@ def _call_gemini(
     }
     if model.startswith("gemini-2.5"):
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    elif model.startswith("gemini-4") or (model.startswith("gemini-3") and "lite" not in model.lower()):
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
 
     payload = {
         "systemInstruction": {"parts": [{"text": system_instruction}]},
@@ -307,7 +309,7 @@ def run_structured_batch(
     user_payload = build_batch_user_payload(stories)
     timeout_sec = float(llm_cfg.get("request_timeout_seconds", 180))
     temperature = float(llm_cfg.get("temperature", 0.1))
-    max_output_tokens = int(llm_cfg.get("max_output_tokens", 8192))
+    max_output_tokens = int(llm_cfg.get("max_output_tokens", 16384))
     max_retries = max(1, int(llm_cfg.get("max_retries_per_model", 2)))
     model_chain: list[dict[str, str]] = llm_cfg.get("model_chain") or []
 

@@ -246,12 +246,13 @@ class ModelEntry(_StrictModel):
 class LLMProvidersConfig(_StrictModel):
     request_timeout_seconds: float = Field(default=180, ge=5.0, le=600.0)
     temperature: float = Field(default=0.1, ge=0.0, le=1.0)
-    max_output_tokens: StrictInt = Field(default=8192, ge=512, le=65536)
+    max_output_tokens: StrictInt = Field(default=16384, ge=512, le=65536)
     max_retries_per_model: StrictInt = Field(default=2, ge=1, le=5)
     model_chain: list[ModelEntry] = Field(
         default_factory=lambda: [
-            ModelEntry(provider="gemini", model="gemini-2.5-flash"),
-            ModelEntry(provider="gemini", model="gemini-2.5-flash-lite"),
+            ModelEntry(provider="gemini", model="gemini-4-hydrogen"),
+            ModelEntry(provider="gemini", model="gemini-3.8-flash"),
+            ModelEntry(provider="gemini", model="gemini-3.5-flash-lite"),
             ModelEntry(provider="openrouter", model="openrouter/free"),
         ]
     )

@@ -34,6 +34,7 @@ class LLMClientTests(unittest.TestCase):
             )
             self.assertTrue(res.success)
             self.assertEqual(res.provider, "gemini")
+            self.assertEqual(res.model, "gemini-4-hydrogen")
             self.assertEqual(len(h.llm.calls), 1)
             call = h.llm.calls[0]
             self.assertEqual(call["headers"].get("x-goog-api-key"), "gem-key-1")
@@ -41,8 +42,24 @@ class LLMClientTests(unittest.TestCase):
             gen_cfg = call["request_json"]["generationConfig"]
             self.assertEqual(gen_cfg["responseMimeType"], "application/json")
             self.assertIn("responseJsonSchema", gen_cfg)
-            self.assertEqual(gen_cfg["thinkingConfig"], {"thinkingBudget": 0})
+            self.assertEqual(gen_cfg["thinkingConfig"], {"thinkingLevel": "LOW"})
             self.assertIn("PR-20261209-001", res.stories_by_ticket)
+
+    def test_legacy_gemini_25_keeps_thinking_budget_zero(self) -> None:
+        cfg_25 = {
+            **DEFAULT_CONFIG["llm_providers"],
+            "model_chain": [{"provider": "gemini", "model": "gemini-2.5-flash"}],
+        }
+        with DeskHarness() as h:
+            res = run_structured_batch(
+                self._sample_story(),
+                llm_cfg=cfg_25,
+                secrets=Secrets("h", 993, "a@b.c", "pw", True, "gem-key-1", ""),
+                transport=h.llm.as_httpx_transport(),
+            )
+            self.assertTrue(res.success)
+            gen_cfg = h.llm.calls[0]["request_json"]["generationConfig"]
+            self.assertEqual(gen_cfg["thinkingConfig"], {"thinkingBudget": 0})
 
     def test_429_failover_and_openrouter_json_schema_fallback(self) -> None:
         or_attempts = {"count": 0}

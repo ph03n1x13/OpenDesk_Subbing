@@ -233,6 +233,14 @@ export async function renderSettingsView(container, { onClose, onSaved, onToast 
     const trigCount = el("input", { className: "input", type: "number", min: "1", value: String(cfg.batch_trigger.batch_trigger_count) });
     const waitMin = el("input", { className: "input", type: "number", min: "0", step: "1", value: String(cfg.batch_trigger.max_wait_minutes) });
     const flushTimes = el("input", { className: "input", type: "text", value: (cfg.batch_trigger.daily_flush_times || []).join(", ") });
+    const modelChainArea = el("textarea", {
+      className: "textarea",
+      rows: 4,
+      placeholder: "gemini/gemini-4-hydrogen\ngemini/gemini-3.8-flash\ngemini/gemini-3.5-flash-lite\nopenrouter/openrouter/free",
+    });
+    modelChainArea.value = (cfg.llm_providers.model_chain || [])
+      .map((m) => `${m.provider}/${m.model}`)
+      .join("\n");
     const errEl = el("p", { className: "form-error", hidden: true });
     const saveBtn = el("button", { className: "btn btn-primary", type: "submit", textContent: "Save AI & Batch Settings" });
 
@@ -245,6 +253,22 @@ export async function renderSettingsView(container, { onClose, onSaved, onToast 
         nextCfg.batch_trigger.batch_trigger_count = Math.max(1, Number(trigCount.value || 5));
         nextCfg.batch_trigger.max_wait_minutes = Math.max(0, Number(waitMin.value || 45));
         nextCfg.batch_trigger.daily_flush_times = linesToList(flushTimes.value);
+
+        const parsedChain = modelChainArea.value
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => {
+            const slash = line.indexOf("/");
+            if (slash <= 0 || slash === line.length - 1) {
+              throw new Error(`Invalid model entry '${line}'. Use provider/model (e.g. gemini/gemini-4-hydrogen).`);
+            }
+            return {
+              provider: line.slice(0, slash).trim().toLowerCase(),
+              model: line.slice(slash + 1).trim(),
+            };
+          });
+        nextCfg.llm_providers.model_chain = parsedChain;
 
         const secUpdates = {};
         if (geminiInput.value.trim()) secUpdates.GEMINI_API_KEY = geminiInput.value.trim();
@@ -278,6 +302,10 @@ export async function renderSettingsView(container, { onClose, onSaved, onToast 
       el("div", { className: "field-row" },
         el("div", { className: "field-group" }, el("label", { className: "field-label", textContent: "Batch Trigger Count (PRs)" }), trigCount),
         el("div", { className: "field-group" }, el("label", { className: "field-label", textContent: "Max Wait Timeout (minutes)" }), waitMin)
+      ),
+      el("div", { className: "field-group" },
+        el("label", { className: "field-label", textContent: "Model Failover Chain (provider/model, one per line)" }),
+        modelChainArea
       ),
       el("div", { className: "field-group" },
         el("label", { className: "field-label", textContent: "Daily Flush Times (HH:MM, comma-separated)" }),
