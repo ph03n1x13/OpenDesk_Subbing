@@ -34,6 +34,7 @@ from .utils import (
     READY_FOR_CMS_DIR,
     STAGING_BATCH_DIR,
     atomic_write_text,
+    get_paths,
     log_event,
     now_iso,
     safe_slug,
@@ -69,7 +70,8 @@ def stage_batch_input(slice_records: list[dict[str, Any]]) -> tuple[str, list[di
     Build `state/.staging/batch_in.txt` and `batch_manifest.json` from a slice of
     `READY_FOR_BATCH` PR records. Returns `(batch_prompt_text, valid_manifest_items)`.
     """
-    STAGING_BATCH_DIR.mkdir(parents=True, exist_ok=True)
+    paths = get_paths()
+    paths.staging_batch_dir.mkdir(parents=True, exist_ok=True)
     blocks: list[str] = []
     manifest_items: list[dict[str, Any]] = []
 
@@ -110,9 +112,9 @@ def stage_batch_input(slice_records: list[dict[str, Any]]) -> tuple[str, list[di
         return "", []
 
     batch_prompt = "\n\n".join(blocks) + "\n"
-    atomic_write_text(BATCH_IN_FILE, batch_prompt)
+    atomic_write_text(paths.batch_in_file, batch_prompt)
     atomic_write_text(
-        BATCH_MANIFEST_FILE,
+        paths.batch_manifest_file,
         json.dumps(
             {
                 "created_at": now_iso(),
@@ -137,8 +139,9 @@ def package_batch_output(
     Validate and package each `<<<OUT_START ...>>>` story block from `raw_llm_output`.
     Returns `(packaged_count, failed_count)`.
     """
-    STAGING_BATCH_DIR.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(BATCH_OUT_FILE, raw_llm_output.strip() + "\n")
+    paths = get_paths()
+    paths.staging_batch_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(paths.batch_out_file, raw_llm_output.strip() + "\n")
 
     normalized_out = raw_llm_output.replace("\r\n", "\n")
     by_id: dict[str, str] = {}
@@ -203,7 +206,7 @@ def package_batch_output(
 
             packaged_count += 1
             try:
-                rel_folder = final_dir.relative_to(PROJECT_ROOT).as_posix()
+                rel_folder = final_dir.relative_to(paths.root).as_posix()
             except ValueError:
                 rel_folder = str(final_dir)
             log_event("PACKAGED_OK", f"{ticket_id} -> {rel_folder}", also_print=True)
@@ -221,7 +224,7 @@ def package_batch_output(
 
     # Remove `.staging/` temp files when every item in the slice succeeded
     if failed_count == 0:
-        for tmp in (BATCH_IN_FILE, BATCH_MANIFEST_FILE, BATCH_OUT_FILE):
+        for tmp in (paths.batch_in_file, paths.batch_manifest_file, paths.batch_out_file):
             tmp.unlink(missing_ok=True)
 
     return packaged_count, failed_count
@@ -248,7 +251,7 @@ def _assemble_story_folder(
     headline_slug = safe_slug(first_line, max_len=55, fallback=safe_slug(fallback_subject, max_len=55))
     folder_name = f"{seq_num:03d}_{headline_slug}"
 
-    day_parent = READY_FOR_CMS_DIR / day_date
+    day_parent = get_paths().ready_for_cms_dir / day_date
     final_dir = unique_dir_path(day_parent, folder_name)
     staging_target = day_parent / f".building_{final_dir.name}"
     if staging_target.exists():
@@ -380,7 +383,7 @@ def _quarantine_exhausted_bundle(
 ) -> None:
     """Move a bundle that failed 5 consecutive LLM output attempts to `needs_check/`."""
     dest = unique_dir_path(
-        NEEDS_CHECK_DIR / today_str(),
+        get_paths().needs_check_dir / today_str(),
         f"LLM_RETRY_EXHAUSTED_{unedited_dir.name}",
     )
     shutil.move(str(unedited_dir), str(dest))

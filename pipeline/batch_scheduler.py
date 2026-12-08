@@ -36,7 +36,7 @@ from .packager import (
     package_batch_output,
     stage_batch_input,
 )
-from .utils import STATE_DIR, atomic_write_text, log_event, today_str
+from .utils import STATE_DIR, atomic_write_text, get_paths, log_event, today_str
 
 FLUSH_STATE_FILE = STATE_DIR / "last_daily_flush.json"
 
@@ -52,12 +52,13 @@ def _check_daily_flush_slot(flush_times: list[str]) -> str | None:
     if not flush_times:
         return None
 
+    paths = get_paths()
     now = datetime.datetime.now()
     today = today_str()
     fired_today: list[str] = []
-    if FLUSH_STATE_FILE.is_file():
+    if paths.flush_state_file.is_file():
         try:
-            data = json.loads(FLUSH_STATE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(paths.flush_state_file.read_text(encoding="utf-8"))
             if data.get("date") == today:
                 fired_today = list(data.get("slots", []))
         except Exception:
@@ -77,9 +78,9 @@ def _check_daily_flush_slot(flush_times: list[str]) -> str | None:
         # Trigger if within `[slot_minutes, slot_minutes + 15]`
         if 0 <= (now_minutes - slot_minutes) <= 15:
             fired_today.append(slot)
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            paths.state_dir.mkdir(parents=True, exist_ok=True)
             atomic_write_text(
-                FLUSH_STATE_FILE,
+                paths.flush_state_file,
                 json.dumps({"date": today, "slots": fired_today}, indent=2) + "\n",
             )
             return slot
@@ -300,13 +301,14 @@ def commit_staged_slice_from_manual_agent(ledger: ArchiveLedger) -> int:
     """
     Used by `.opencode/commands/edit-prs.md` after OpenCode writes `state/.staging/batch_out.txt`.
     """
-    if not BATCH_MANIFEST_FILE.is_file() or not BATCH_OUT_FILE.is_file():
+    paths = get_paths()
+    if not paths.batch_manifest_file.is_file() or not paths.batch_out_file.is_file():
         print("STATUS: ERROR_MISSING_STAGING_FILES")
         return 1
 
-    manifest_data = json.loads(BATCH_MANIFEST_FILE.read_text(encoding="utf-8"))
+    manifest_data = json.loads(paths.batch_manifest_file.read_text(encoding="utf-8"))
     manifest_items = manifest_data.get("items", [])
-    raw_out = BATCH_OUT_FILE.read_text(encoding="utf-8")
+    raw_out = paths.batch_out_file.read_text(encoding="utf-8")
 
     pkg_ok, pkg_fail = package_batch_output(raw_out, manifest_items, ledger)
     remaining = len(ledger.get_ready_prs())

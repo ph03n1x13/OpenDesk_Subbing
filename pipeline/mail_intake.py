@@ -56,6 +56,7 @@ from .utils import (
     UNEDITED_DIR,
     atomic_write_bytes,
     atomic_write_text,
+    get_paths,
     log_event,
     now_iso,
     safe_filename,
@@ -263,6 +264,7 @@ def ingest_staged_email_bundle(
     intake_cfg = config["intake_and_conversion"]
     dedup_cfg = config["deduplication"]
     bt_cfg = config["batch_trigger"]
+    paths = get_paths()
 
     clean_body_note = strip_signature_for_note(body_text)
     has_doc_attachments = len(doc_files) > 0
@@ -311,7 +313,7 @@ def ingest_staged_email_bundle(
 
             # Quarantine Bijoy-only / scanned PDF / corrupt files WITH their photos intact!
             q_slug = safe_slug(subject or (doc_files[0].stem if doc_files else "Unreadable_PR"))
-            q_dir = unique_dir_path(NEEDS_CHECK_DIR / today_str(), f"CHECK_{q_slug}")
+            q_dir = unique_dir_path(paths.needs_check_dir / today_str(), f"CHECK_{q_slug}")
             _copy_raw_package_to_dir(
                 dest_dir=q_dir,
                 doc_files=doc_files,
@@ -387,7 +389,7 @@ def ingest_staged_email_bundle(
             seq_tag = f"{(decision.matched_seq_num or 0):03d}"
             b_slug = safe_slug(subject or selected.original_path.stem)
             rel_dir = unique_dir_path(
-                NEEDS_CHECK_DIR / today_str(),
+                paths.needs_check_dir / today_str(),
                 f"RELATED_TO_{seq_tag}_{b_slug}",
             )
             _copy_raw_package_to_dir(
@@ -406,7 +408,7 @@ def ingest_staged_email_bundle(
                 ),
             )
             try:
-                rel_nc_path = rel_dir.relative_to(PROJECT_ROOT).as_posix()
+                rel_nc_path = rel_dir.relative_to(paths.root).as_posix()
             except ValueError:
                 rel_nc_path = str(rel_dir)
 
@@ -458,7 +460,7 @@ def ingest_staged_email_bundle(
         # --- UNIQUE PR: Allocate Sequential Ticket ID & Build `workspace/unedited/` Bundle ---
         ticket_id, seq_num, day_date = ledger.allocate_ticket_id()
         bundle_slug = safe_slug(subject or selected.original_path.stem, max_len=45)
-        bundle_dir = unique_dir_path(UNEDITED_DIR, f"{ticket_id}__{bundle_slug}")
+        bundle_dir = unique_dir_path(paths.unedited_dir, f"{ticket_id}__{bundle_slug}")
         photos_dest = bundle_dir / "photos"
         source_dest = bundle_dir / "source"
         photos_dest.mkdir(parents=True, exist_ok=True)
@@ -764,7 +766,7 @@ def poll_mailbox(
                     continue
 
             # Step 3: Extract attachments into isolated `.staging_mail/` directory
-            staging_dir = STAGING_MAIL_DIR / f"mail_{uid_str}_{uuid.uuid4().hex[:8]}"
+            staging_dir = get_paths().staging_mail_dir / f"mail_{uid_str}_{uuid.uuid4().hex[:8]}"
             staging_docs_dir = staging_dir / "docs"
             staging_photos_dir = staging_dir / "photos"
             staging_docs_dir.mkdir(parents=True, exist_ok=True)

@@ -28,6 +28,7 @@ from typing import Any
 from .utils import (
     CONFIG_FILE,
     ENV_FILE,
+    get_paths,
     log_event,
 )
 
@@ -129,11 +130,12 @@ class Secrets:
         return bool(self.gemini_api_key or self.openrouter_api_key)
 
 
-def parse_env_file(env_path: Path = ENV_FILE) -> dict[str, str]:
+def parse_env_file(env_path: Path | None = None) -> dict[str, str]:
     """Read key=value pairs from `.env` (UTF-8), letting real OS env vars override."""
+    target_env = env_path if env_path is not None else get_paths().env_file
     values: dict[str, str] = {}
-    if env_path.is_file():
-        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    if target_env.is_file():
+        for raw_line in target_env.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -157,7 +159,7 @@ def parse_env_file(env_path: Path = ENV_FILE) -> dict[str, str]:
     return values
 
 
-def load_secrets(env_path: Path = ENV_FILE) -> Secrets:
+def load_secrets(env_path: Path | None = None) -> Secrets:
     """Load and normalize credentials from `.env`."""
     raw = parse_env_file(env_path)
     password = raw.get("EMAIL_PASSWORD") or raw.get("EMAIL_APP_PASSWORD", "")
@@ -500,17 +502,15 @@ class ConfigManager:
       syntax/validation error occurs after a valid initial load.
     """
 
-    def __init__(self, config_path: Path = CONFIG_FILE) -> None:
-        self.config_path = config_path
+    def __init__(self, config_path: Path | None = None) -> None:
+        self.config_path = config_path if config_path is not None else get_paths().config_file
         self._last_mtime_ns: int | None = None
         self._cached_config: dict[str, Any] | None = None
 
     def describe_source(self) -> str:
         """Return human-readable provenance string (relative path + last-modified timestamp)."""
-        from .utils import PROJECT_ROOT
-
         try:
-            label = self.config_path.relative_to(PROJECT_ROOT).as_posix()
+            label = self.config_path.relative_to(get_paths().root).as_posix()
         except ValueError:
             label = self.config_path.name
         if not self.config_path.is_file():

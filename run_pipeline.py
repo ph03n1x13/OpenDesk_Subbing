@@ -245,13 +245,13 @@ def run_doctor() -> int:
     from pipeline.converter_extractor import find_libreoffice
     from pipeline.ledger import ArchiveLedger
     from pipeline.utils import (
-        CONFIG_FILE,
-        ENV_FILE,
         ensure_workspace_Skeleton,
+        get_paths,
         is_file_group_or_world_accessible,
     )
 
     ensure_workspace_Skeleton()
+    paths = get_paths()
     _ = ArchiveLedger()  # Ensures `state/archive_ledger.db` tables exist
     cfg_mgr = ConfigManager()
     cfg = cfg_mgr.get_config(strict=True)
@@ -267,10 +267,10 @@ def run_doctor() -> int:
 
     env_perm_warn = (
         " [WARNING: group/world accessible! Run: chmod 600 .env]"
-        if is_file_group_or_world_accessible(ENV_FILE)
+        if is_file_group_or_world_accessible(paths.env_file)
         else " (permissions OK)"
     )
-    print(f"  .env File          : {'Present' + env_perm_warn if ENV_FILE.is_file() else 'Missing (run --setup)'}")
+    print(f"  .env File          : {'Present' + env_perm_warn if paths.env_file.is_file() else 'Missing (run --setup)'}")
     print(
         f"  IMAP Credentials   : {'Configured (' + _mask_email(secrets.email_address) + ')' if secrets.has_valid_imap() else 'NOT SET (still placeholder values in .env)'}"
     )
@@ -286,7 +286,7 @@ def run_doctor() -> int:
 
     cfg_perm_warn = (
         " [WARNING: group/world accessible! Run: chmod 600 config.json]"
-        if is_file_group_or_world_accessible(CONFIG_FILE)
+        if is_file_group_or_world_accessible(paths.config_file)
         else ""
     )
     allowed = cfg["filtering"]["allowed_senders"]
