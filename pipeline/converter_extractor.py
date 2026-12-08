@@ -88,21 +88,32 @@ class _HTMLTextExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self._skip_depth = 0
+        self._row_cells = 0
         self._chunks: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         if t in self.SKIP_TAGS:
             self._skip_depth += 1
-        elif t in self.BLOCK_TAGS:
-            self._chunks.append("\n")
+        elif self._skip_depth == 0:
+            if t in ("tr", "table"):
+                self._row_cells = 0
+            if t in self.BLOCK_TAGS:
+                self._chunks.append("\n")
+            elif t in ("td", "th"):
+                if self._row_cells > 0:
+                    self._chunks.append(" | ")
+                self._row_cells += 1
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
         if t in self.SKIP_TAGS and self._skip_depth > 0:
             self._skip_depth -= 1
-        elif t in self.BLOCK_TAGS:
-            self._chunks.append("\n")
+        elif self._skip_depth == 0:
+            if t in ("tr", "table"):
+                self._row_cells = 0
+            if t in self.BLOCK_TAGS:
+                self._chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth == 0 and data:
@@ -117,6 +128,7 @@ def html_to_plain_text(html_str: str) -> str:
     parser = _HTMLTextExtractor()
     try:
         parser.feed(html_str)
+        parser.close()
         return clean_whitespace(parser.get_text())
     except Exception:
         fallback = re.sub(r"<[^>]+>", " ", html_str)
@@ -255,6 +267,11 @@ def extract_docx_text(file_path: Path) -> str:
                 if line and line not in seen_headers:
                     seen_headers.add(line)
                     header_lines.append(line)
+            for tbl in hdr.tables:
+                tbl_str = _format_docx_table(tbl)
+                if tbl_str and tbl_str not in seen_headers:
+                    seen_headers.add(tbl_str)
+                    header_lines.append(tbl_str)
 
     if header_lines:
         parts.append("[Letterhead / Header]\n" + "\n".join(header_lines))
@@ -284,8 +301,9 @@ def extract_docx_text(file_path: Path) -> str:
 
 def extract_pdf_text(file_path: Path) -> str:
     """
-    Extract selectable text in reading order (`sort=True`) from `.pdf` via PyMuPDF,
-    deduplicating corporate letterhead headers/footers repeated across pages 2..N.
+    Extract selectable text in PyMuPDF reading-order blocks (`sort=False`) from `.pdf`
+    so multi-column layouts are not scrambled, while deduplicating corporate letterhead
+    headers/footers repeated across pages 2..N.
     """
     with pymupdf.open(str(file_path)) as pdf_doc:
         if pdf_doc.needs_pass:
@@ -293,7 +311,7 @@ def extract_pdf_text(file_path: Path) -> str:
 
         raw_pages: list[list[str]] = []
         for page in pdf_doc:
-            page_str = page.get_text("text", sort=True)
+            page_str = page.get_text("text", sort=False)
             if page_str and page_str.strip():
                 lines = [ln.strip() for ln in page_str.splitlines() if ln.strip()]
                 if lines:
@@ -317,9 +335,14 @@ def extract_pdf_text(file_path: Path) -> str:
 
 
 def extract_txt_file(file_path: Path) -> str:
-    """Read `.txt` file safely across UTF-8, UTF-8-BOM, UTF-16, and Windows cp1252."""
+    """Read `.txt` file safely across UTF-16 (BOM), UTF-8/BOM, and Windows cp1252."""
     raw = file_path.read_bytes()
-    for enc in ("utf-8-sig", "utf-8", "utf-16", "cp1252"):
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return trim_boilerplate(raw.decode("utf-16"))
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8-sig", "cp1252"):
         try:
             return trim_boilerplate(raw.decode(enc))
         except UnicodeDecodeError:
