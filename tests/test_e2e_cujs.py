@@ -8,8 +8,10 @@ LLM failover -> .docx/_clean.txt packaging pipeline via `PipelineHarness` and
 
 from __future__ import annotations
 
+from pathlib import Path
 import shutil
 import unittest
+from unittest.mock import patch
 
 import docx
 from docx.oxml.ns import qn
@@ -168,6 +170,12 @@ class NewsroomE2ECUJTests(unittest.TestCase):
             self.assertEqual(len(list(story_dir.glob("*.png"))), 1)
             clean_before = list(story_dir.glob("*_clean.txt"))[0].read_text(encoding="utf-8")
 
+            # Simulate human sub-editor editing A's `.docx` before B.docx arrives
+            docx_path = list(story_dir.glob("*.docx"))[0]
+            human_doc = docx.Document(str(docx_path))
+            human_doc.add_paragraph("Human editor verified figures with bank spokesperson.")
+            human_doc.save(str(docx_path))
+
             # 4. Later, partner angle B.docx arrives -> parked in needs_check + retroactive CAUTION on A
             h.receive_email(
                 sender="editor@newsroom.org",
@@ -187,11 +195,37 @@ class NewsroomE2ECUJTests(unittest.TestCase):
                 clean_before,
             )
 
-            docx_path = list(story_dir.glob("*.docx"))[0]
             rebuilt = docx.Document(str(docx_path))
             table_text = "\n".join(c.text for t in rebuilt.tables for r in t.rows for c in r.cells)
+            para_text = "\n".join(p.text for p in rebuilt.paragraphs)
             self.assertIn("CAUTION", table_text)
             self.assertIn("B_SolarGrid.docx", table_text)
+            self.assertIn("Human editor verified figures with bank spokesperson.", para_text)
+            self.assertEqual(list(story_dir.glob("*.part")), [])
+
+            # 4b. If `.docx` is locked by Word when a 3rd angle arrives, marker still drops and no `.part` remains
+            pr_c2 = (
+                "Apex Green Bank PLC and SolarGrid Bangladesh Limited jointly briefed textile exporters "
+                "on 26 November 2026 in Dhaka regarding the Tk5,000 crore solar financing facility across "
+                "14 industrial zones at 7 per cent interest for 1,200 factories."
+            )
+            h.receive_email(
+                sender="desk@newsroom.org",
+                subject="Exporters briefed on Apex solar scheme",
+                attachments=[("B2_Exporters.docx", make_docx_bytes([pr_c2]), "application", "vnd.openxmlformats-officedocument.wordprocessingml.document")],
+                message_id="<cuj03-b2@newsroom.org>",
+            )
+            orig_replace = Path.replace
+
+            def _lock_docx_replace(self_path: Path, target: Path) -> Path:
+                if Path(target) == docx_path:
+                    raise PermissionError("locked by Word")
+                return orig_replace(self_path, target)
+
+            with patch.object(Path, "replace", autospec=True, side_effect=_lock_docx_replace):
+                h.run_cycle(force_flush=False)
+            self.assertEqual(list(story_dir.glob("*.part")), [])
+            self.assertIn("B2_Exporters.docx", (story_dir / "00_CAUTION_RELATED_PR_IN_NEEDS_CHECK.txt").read_text(encoding="utf-8"))
 
             # 5. Simulate editor moving/deleting finished folder from disk -> never re-downloaded
             shutil.rmtree(story_dir)
