@@ -142,22 +142,30 @@ def run_first_time_setup() -> int:
 # ---------------------------------------------------------------------------
 # 2. OS SCHEDULER INSTALL / UNINSTALL HELPERS (CRON & WINDOWS SCHTASKS)
 # ---------------------------------------------------------------------------
+def _preferred_windows_python(py_exec: str) -> str:
+    """Prefer `pythonw.exe` next to `python.exe` on Windows so scheduled runs stay hidden."""
+    pythonw = Path(py_exec).with_name("pythonw.exe")
+    return str(pythonw) if pythonw.is_file() else py_exec
+
+
 def install_os_schedule(interval_minutes: int = 3) -> int:
     """Install a recurring `--once` schedule in user crontab (POSIX) or Task Scheduler (Windows)."""
     vpy = _venv_python_path()
     py_exec = str(vpy) if vpy.exists() else sys.executable
     script_path = str(Path(__file__).resolve())
     interval = max(1, min(59, interval_minutes))
+    (PROJECT_ROOT / "logs").mkdir(parents=True, exist_ok=True)
 
     if os.name == "nt":
         task_name = "OpenDesk_Subbing_Pipeline"
+        win_exec = _preferred_windows_python(py_exec)
         cmd = [
             "schtasks",
             "/Create",
             "/SC", "MINUTE",
             "/MO", str(interval),
             "/TN", task_name,
-            "/TR", f'"{py_exec}" "{script_path}" --once',
+            "/TR", f'"{win_exec}" "{script_path}" --once',
             "/F",
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -179,7 +187,7 @@ def install_os_schedule(interval_minutes: int = 3) -> int:
     ]
     cron_line = (
         f'*/{interval} * * * * cd "{PROJECT_ROOT}" && "{py_exec}" "{script_path}" --once '
-        f'>> "{PROJECT_ROOT / "logs" / "cron.log"}" 2>&1 {CRON_MARKER}'
+        f'>/dev/null 2>> "{PROJECT_ROOT / "logs" / "cron.log"}" {CRON_MARKER}'
     )
     lines.append(cron_line)
     new_crontab = "\n".join(lines).strip() + "\n"
@@ -371,13 +379,13 @@ def execute_single_cycle(
         if not skip_fetch:
             poll_mailbox(config=cfg, secrets=secrets, ledger=ledger)
 
-        run_pending_batches_if_triggered(
+        _, total_failed = run_pending_batches_if_triggered(
             config=cfg,
             secrets=secrets,
             ledger=ledger,
             force_flush=force_flush,
         )
-    return 0
+    return 1 if (force_flush and total_failed > 0) else 0
 
 
 def run_daemon_loop(*, skip_fetch: bool = False) -> int:

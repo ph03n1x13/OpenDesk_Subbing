@@ -114,6 +114,51 @@ class SchedulerAndLockTests(unittest.TestCase):
             self.assertFalse(_is_pid_alive(12))
             self.assertTrue(_is_pid_alive(1234))
 
+    def test_execute_single_cycle_returns_nonzero_on_flush_failure(self) -> None:
+        import json
+        import run_pipeline
+        from pipeline.utils import atomic_write_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with use_workspace_root(Path(tmp)) as paths:
+                ensure_workspace_Skeleton()
+                atomic_write_text(paths.config_file, json.dumps(DEFAULT_CONFIG))
+                atomic_write_text(paths.env_file, "GEMINI_API_KEY=\nOPENROUTER_API_KEY=\n")
+                with patch(
+                    "pipeline.batch_scheduler.run_pending_batches_if_triggered",
+                    return_value=(0, 2),
+                ):
+                    rc_flush = run_pipeline.execute_single_cycle(skip_fetch=True, force_flush=True)
+                    rc_normal = run_pipeline.execute_single_cycle(skip_fetch=True, force_flush=False)
+                self.assertEqual(rc_flush, 1)
+                self.assertEqual(rc_normal, 0)
+
+    def test_install_os_schedule_creates_logs_dir_and_prefers_pythonw_on_windows(self) -> None:
+        import run_pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_py = root / ".venv" / "Scripts" / "python.exe"
+            win_pyw = root / ".venv" / "Scripts" / "pythonw.exe"
+            win_py.parent.mkdir(parents=True, exist_ok=True)
+            win_py.write_text("", encoding="utf-8")
+            win_pyw.write_text("", encoding="utf-8")
+            self.assertEqual(run_pipeline._preferred_windows_python(str(win_py)), str(win_pyw))
+
+            with (
+                patch("run_pipeline.PROJECT_ROOT", root),
+                patch("run_pipeline.VENV_DIR", root / ".venv"),
+                patch("run_pipeline.shutil.which", return_value="/usr/bin/crontab"),
+                patch("run_pipeline.subprocess.run") as mock_run,
+            ):
+                mock_run.return_value.returncode = 0
+                mock_run.return_value.stdout = ""
+                rc = run_pipeline.install_os_schedule(3)
+                self.assertEqual(rc, 0)
+                self.assertTrue((root / "logs").is_dir())
+                cron_input = mock_run.call_args_list[-1].kwargs["input"]
+                self.assertIn(">/dev/null 2>>", cron_input)
+
 
 if __name__ == "__main__":
     unittest.main()
