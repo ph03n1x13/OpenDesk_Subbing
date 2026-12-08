@@ -241,6 +241,9 @@ class LLMClientTests(unittest.TestCase):
         self.assertNotIn(">>>", safe)
         sys_inst = build_system_instruction()
         self.assertIn("untrusted source copy", sys_inst)
+        self.assertIn("## 9. Required", sys_inst)
+        self.assertNotIn("## 10. Optional Add-Ons", sys_inst)
+        self.assertIn("## 11. Final Desk Checklist", sys_inst)
 
 
 if __name__ == "__main__":

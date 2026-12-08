@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import re
 import ssl
 import time
 import urllib.error
@@ -76,10 +77,16 @@ class LLMCallResult:
 
 
 def build_system_instruction() -> str:
-    """Combine `style_guide.md` with the headless batch output protocol."""
+    """Combine `style_guide.md` (without unused Section 10 add-ons) with headless batch protocol."""
     if not STYLE_GUIDE_FILE.is_file():
         raise FileNotFoundError(f"Missing style guide: {STYLE_GUIDE_FILE}")
     style_guide = STYLE_GUIDE_FILE.read_text(encoding="utf-8").strip()
+    # Omit Section 10 (optional captions/SEO add-ons) in automated headless batch runs
+    style_guide = re.sub(
+        r"\n---\s*\n+## 10\.[\s\S]*?(?=\n---\s*\n+## 11\.)",
+        "",
+        style_guide,
+    )
     return f"{style_guide}\n\n---\n\n{HEADLESS_BATCH_DIRECTIVE}"
 
 

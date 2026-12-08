@@ -196,10 +196,6 @@ def build_batch_slices(
     for pr in ready_prs:
         words = int(pr.get("word_count") or 0)
         if words >= solo_thresh:
-            if current_slice:
-                slices.append(current_slice)
-                current_slice = []
-                current_words = 0
             slices.append([pr])
             continue
 
