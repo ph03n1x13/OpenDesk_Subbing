@@ -65,6 +65,11 @@ def _parse_header_meta(raw_meta: str) -> dict[str, str]:
     return meta
 
 
+def _sanitize_for_batch_prompt(text: str) -> str:
+    """Neutralize delimiter tokens inside untrusted PR copy before staging into `batch_in.txt`."""
+    return text.replace("<<<", "«««").replace(">>>", "»»»")
+
+
 def stage_batch_input(slice_records: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
     """
     Build `state/.staging/batch_in.txt` and `batch_manifest.json` from a slice of
@@ -94,7 +99,7 @@ def stage_batch_input(slice_records: list[dict[str, Any]]) -> tuple[str, list[di
             f"| lang: {pr_rec['detected_language']} | words: {words}>>>"
         )
         footer = f"<<<PR_END | id: {item_id}>>>"
-        blocks.append(f"{header}\n{text}\n{footer}")
+        blocks.append(f"{header}\n{_sanitize_for_batch_prompt(text)}\n{footer}")
 
         manifest_items.append(
             {
