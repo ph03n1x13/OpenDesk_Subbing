@@ -49,7 +49,7 @@ BATCH_OUT_FILE = STAGING_BATCH_DIR / "batch_out.txt"
 MAX_ITEM_RETRIES = 5
 
 OUT_BLOCK_RE = re.compile(
-    r"<<<OUT_START\s*\|([^>]+)>>>\s*\n(.*?)\n<<<OUT_END(?:\s*\|[^>]*)?>>>",
+    r"<<<OUT_START\s*\|([^>]+)>>>\s*\n((?:(?!<<<OUT_START).)*?)\s*<<<OUT_END(?:\s*\|[^>]*)?>>>",
     re.DOTALL,
 )
 
@@ -140,20 +140,27 @@ def package_batch_output(
     STAGING_BATCH_DIR.mkdir(parents=True, exist_ok=True)
     atomic_write_text(BATCH_OUT_FILE, raw_llm_output.strip() + "\n")
 
-    normalized_out = raw_llm_output.replace("\r\n", "\n")
-    by_id: dict[str, str] = {}
+    normalized_out = raw_llm_output.replace("\r\n", "\n").replace("\r", "\n")
     by_ticket: dict[str, str] = {}
+    by_id: dict[str, tuple[str | None, str]] = {}
+    ambiguous_ids: set[str] = set()
 
     for match in OUT_BLOCK_RE.finditer(normalized_out):
         meta = _parse_header_meta(match.group(1))
         body = match.group(2).strip()
+        block_ticket = meta.get("ticket") or None
+        if block_ticket:
+            by_ticket[block_ticket] = body
         if "id" in meta:
-            by_id[meta["id"].zfill(2)] = body
-        if "ticket" in meta:
-            by_ticket[meta["ticket"]] = body
+            norm_id = meta["id"].zfill(2)
+            if norm_id in by_id:
+                ambiguous_ids.add(norm_id)
+            else:
+                by_id[norm_id] = (block_ticket, body)
 
     # Fetch fresh caution notes from SQLite in case a `B.docx` arrived while the batch ran
     ready_lookup = {r["ticket_id"]: r for r in ledger.get_ready_prs()}
+    manifest_tickets = {str(it["ticket_id"]) for it in manifest_items}
 
     packaged_count = 0
     failed_count = 0
@@ -165,7 +172,31 @@ def package_batch_output(
         day_date = item["day_date"]
         u_dir = Path(item["unedited_dir"])
 
-        edited_body = by_id.get(item_id) or by_ticket.get(ticket_id)
+        fresh_rec = ready_lookup.get(ticket_id)
+        if fresh_rec is None:
+            log_event(
+                "PACKAGE_SKIP",
+                f"{ticket_id} is no longer READY_FOR_BATCH; skipping.",
+            )
+            continue
+        if not u_dir.is_dir():
+            log_event(
+                "PACKAGE_SKIP",
+                f"{ticket_id} unedited directory missing ({u_dir}); skipping.",
+                also_print=True,
+            )
+            continue
+
+        edited_body = by_ticket.get(ticket_id)
+        if not edited_body and item_id in by_id and item_id not in ambiguous_ids:
+            block_ticket, candidate_body = by_id[item_id]
+            if (
+                block_ticket is None
+                or block_ticket == ticket_id
+                or block_ticket not in manifest_tickets
+            ):
+                edited_body = candidate_body
+
         if not edited_body or len(edited_body.split()) < 12:
             failed_count += 1
             retries = ledger.increment_retry(ticket_id)
@@ -178,7 +209,6 @@ def package_batch_output(
                 _quarantine_exhausted_bundle(u_dir, ticket_id, ledger)
             continue
 
-        fresh_rec = ready_lookup.get(ticket_id) or {}
         caution_notes: list[dict[str, str]] = json.loads(
             fresh_rec.get("caution_notes_json") or "[]"
         )

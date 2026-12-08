@@ -480,6 +480,270 @@ class OpenDeskSubbingPipelineTests(unittest.TestCase):
         fallback_cfg = hot_mgr.get_config(strict=False)
         self.assertEqual(fallback_cfg["batch_trigger"]["batch_trigger_count"], 3)
 
+    def _ingest_text_pr(
+        self,
+        *,
+        uid: int,
+        slug: str,
+        subject: str,
+        body: str,
+        photo_name: str | None = None,
+    ) -> str:
+        """Helper to ingest a unique PR bundle into `workspace/unedited/`."""
+        sdir = self.root / f"mail_{slug}_{uid}"
+        sdir.mkdir()
+        doc_path = _make_docx(sdir / f"{slug}.docx", [body])
+        photos: list[Path] = []
+        if photo_name:
+            photo_path = sdir / photo_name
+            _make_png(photo_path, 500, 350, (20 + uid % 100, 80, 120))
+            photos.append(photo_path)
+        disp = ingest_staged_email_bundle(
+            imap_key=f"INBOX:1:{uid}",
+            message_id=f"<msg-{slug}-{uid}@test>",
+            outer_sender="editor@example.org",
+            forwarded_sender=None,
+            subject=subject,
+            received_at="2026-12-08T10:00:00",
+            body_text="",
+            doc_files=[doc_path],
+            photo_files=photos,
+            staging_dir=sdir,
+            config=self.cfg,
+            ledger=self.ledger,
+        )
+        self.assertEqual(disp, "ACCEPTED")
+        return self.ledger.get_ready_prs()[-1]["ticket_id"]
+
+    def test_11_unclosed_out_start_does_not_swallow_next_story(self) -> None:
+        """Unclosed <<<OUT_START>>> for story 01 must fail cleanly without swallowing story 02."""
+        t1 = self._ingest_text_pr(
+            uid=201,
+            slug="metro_rail",
+            subject="DMTCL expands Dhaka Metro Rail Line 6 schedule",
+            body=(
+                "Dhaka Mass Transit Company Limited announced on 18 March 2026 in Dhaka that "
+                "Metro Rail Line 6 trains will run every eight minutes during peak hours across "
+                "16 stations under a Tk2,400 crore operations upgrade programme."
+            ),
+        )
+        t2 = self._ingest_text_pr(
+            uid=202,
+            slug="ctg_port",
+            subject="Chattogram Port Authority launches automated gate",
+            body=(
+                "Chattogram Port Authority opened an automated container gate on 14 April 2026 "
+                "under a Tk850 crore terminal modernisation project aimed at cutting truck "
+                "turnaround times by 35 per cent for maritime exporters."
+            ),
+        )
+        _, manifest_items = stage_batch_input(self.ledger.get_ready_prs())
+
+        raw_out = (
+            f"<<<OUT_START | id: 01 | ticket: {t1}>>>\n"
+            f"DMTCL expands Dhaka Metro Rail peak service\n\n"
+            f"DHAKA — Truncated story text for Metro Rail without closing marker\n"
+            f"<<<OUT_START | id: 02 | ticket: {t2}>>>\n"
+            f"Chattogram Port Authority opens automated container gate\n\n"
+            f"CHATTOGRAM — Chattogram Port Authority opened an automated container gate on "
+            f"14 April 2026 under a Tk850 crore modernisation project, said a press release.\n\n"
+            f"---\n"
+            f"TO CHECK / MISSING DATA & FLAGS:\n"
+            f"- None: all facts, dates, and figures consistent in source.\n"
+            f"<<<OUT_END | id: 02>>>\n"
+        )
+        pkg_ok, pkg_fail = package_batch_output(raw_out, manifest_items, self.ledger)
+        self.assertEqual((pkg_ok, pkg_fail), (1, 1))
+
+        clean_files = list(self.ready.rglob("*_clean.txt"))
+        self.assertEqual(len(clean_files), 1)
+        clean_text = clean_files[0].read_text(encoding="utf-8")
+        self.assertIn("Chattogram Port Authority", clean_text)
+        self.assertNotIn("Truncated story text for Metro Rail", clean_text)
+
+        remaining = self.ledger.get_ready_prs()
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0]["ticket_id"], t1)
+        self.assertEqual(remaining[0]["retry_count"], 1)
+
+    def test_12_duplicate_and_mismatched_ids_resolve_by_ticket_first(self) -> None:
+        """Duplicate or mismatched id headers must resolve by ticket_id without shadowing."""
+        t1 = self._ingest_text_pr(
+            uid=211,
+            slug="bpdb_sylhet",
+            subject="BPDB commissions Sylhet grid substation",
+            body=(
+                "Bangladesh Power Development Board commissioned a 132 kV grid substation in "
+                "Sylhet on 09 May 2026 at a cost of Tk320 crore to stabilise electricity supply "
+                "for 95,000 industrial and household consumers."
+            ),
+        )
+        t2 = self._ingest_text_pr(
+            uid=212,
+            slug="rajshahi_agri",
+            subject="Grameen Telecom launches Rajshahi agritech hub",
+            body=(
+                "Grameen Telecom Foundation launched an agritech training hub in Rajshahi on "
+                "21 June 2026 with a Tk190 crore fund to support 4,500 smallholder mango "
+                "and paddy growers with cold-storage logistics."
+            ),
+        )
+        _, manifest_items = stage_batch_input(self.ledger.get_ready_prs())
+
+        # Subcase A: LLM emits duplicate `id: 01` on both blocks, distinguished by `ticket:`
+        dup_id_out = (
+            f"<<<OUT_START | id: 01 | ticket: {t1}>>>\n"
+            f"BPDB commissions Tk320 crore Sylhet substation\n\n"
+            f"SYLHET — Bangladesh Power Development Board commissioned a Tk320 crore grid "
+            f"substation in Sylhet on 9 May 2026 for 95,000 consumers, said a press release.\n\n"
+            f"---\nTO CHECK / MISSING DATA & FLAGS:\n- None.\n"
+            f"<<<OUT_END | id: 01>>>\n\n"
+            f"<<<OUT_START | id: 01 | ticket: {t2}>>>\n"
+            f"Grameen Telecom opens Tk190 crore Rajshahi agritech hub\n\n"
+            f"RAJSHAHI — Grameen Telecom Foundation launched a Tk190 crore agritech hub in "
+            f"Rajshahi on 21 June 2026 for 4,500 growers, said a press release.\n\n"
+            f"---\nTO CHECK / MISSING DATA & FLAGS:\n- None.\n"
+            f"<<<OUT_END | id: 01>>>\n"
+        )
+        pkg_ok, pkg_fail = package_batch_output(dup_id_out, manifest_items, self.ledger)
+        self.assertEqual((pkg_ok, pkg_fail), (2, 0))
+        clean_texts = {
+            p.parent.name[:3]: p.read_text(encoding="utf-8")
+            for p in self.ready.rglob("*_clean.txt")
+        }
+        self.assertIn("Sylhet substation", clean_texts["001"])
+        self.assertIn("Rajshahi agritech hub", clean_texts["002"])
+
+        # Subcase B: Block carries `id: 01` (belongs to T3) alongside `ticket: T4` while T3 is omitted
+        t3 = self._ingest_text_pr(
+            uid=213,
+            slug="khulna_shipyard",
+            subject="Khulna Shipyard delivers coastal patrol vessel",
+            body=(
+                "Khulna Shipyard Limited handed over a new coastal patrol vessel on 11 July 2026 "
+                "built for Tk410 crore to strengthen riverine customs enforcement across 22 "
+                "southern districts."
+            ),
+        )
+        t4 = self._ingest_text_pr(
+            uid=214,
+            slug="barishal_bridge",
+            subject="Roads Department opens Barishal river bridge",
+            body=(
+                "Roads and Highways Department opened a 640-metre bridge in Barishal on "
+                "19 August 2026 constructed at Tk760 crore to connect four agricultural "
+                "sub-districts directly to Dhaka."
+            ),
+        )
+        _, manifest_b = stage_batch_input(self.ledger.get_ready_prs())
+        mismatched_out = (
+            f"<<<OUT_START | id: 01 | ticket: {t4}>>>\n"
+            f"Roads Department opens Tk760 crore Barishal bridge\n\n"
+            f"BARISHAL — Roads and Highways Department opened a Tk760 crore bridge in Barishal "
+            f"on 19 August 2026 linking four sub-districts, said a press release.\n\n"
+            f"---\nTO CHECK / MISSING DATA & FLAGS:\n- None.\n"
+            f"<<<OUT_END | id: 01>>>\n"
+        )
+        ok_b, fail_b = package_batch_output(mismatched_out, manifest_b, self.ledger)
+        self.assertEqual((ok_b, fail_b), (1, 1))
+        rem_b = self.ledger.get_ready_prs()
+        self.assertEqual(len(rem_b), 1)
+        self.assertEqual(rem_b[0]["ticket_id"], t3)
+
+    def test_13_partial_batch_rerun_skips_already_packaged_and_missing_dirs(self) -> None:
+        """Re-running package_batch_output skips already-PACKAGED items and missing unedited dirs."""
+        import shutil
+
+        t1 = self._ingest_text_pr(
+            uid=221,
+            slug="sonali_bonds",
+            subject="Sonali Bank issues Tk1,200 crore green bond",
+            body=(
+                "Sonali Bank PLC issued a Tk1,200 crore green bond on 03 September 2026 in Dhaka "
+                "at an 8.5 per cent coupon rate to finance effluent treatment upgrades across "
+                "300 textile mills."
+            ),
+            photo_name="bond_ceremony.png",
+        )
+        t2 = self._ingest_text_pr(
+            uid=222,
+            slug="biman_cargo",
+            subject="Biman Cargo adds cold-chain pharma terminal",
+            body=(
+                "Biman Bangladesh Airlines inaugurated a Tk540 crore cold-chain pharma cargo "
+                "terminal on 15 October 2026 capable of handling 18,000 tonnes of medical "
+                "exports per year."
+            ),
+        )
+        _, manifest_items = stage_batch_input(self.ledger.get_ready_prs())
+
+        block_t1 = (
+            f"<<<OUT_START | id: 01 | ticket: {t1}>>>\n"
+            f"Sonali Bank issues Tk1,200 crore green bond\n\n"
+            f"DHAKA — Sonali Bank PLC issued a Tk1,200 crore green bond on 3 September 2026 "
+            f"at 8.5 per cent interest for 300 textile mills, said a press release.\n\n"
+            f"---\nTO CHECK / MISSING DATA & FLAGS:\n- None.\n"
+            f"<<<OUT_END | id: 01>>>\n"
+        )
+        block_t2 = (
+            f"<<<OUT_START | id: 02 | ticket: {t2}>>>\n"
+            f"Biman opens Tk540 crore pharma cargo terminal\n\n"
+            f"DHAKA — Biman Bangladesh Airlines opened a Tk540 crore cold-chain terminal on "
+            f"15 October 2026 for 18,000 tonnes of annual exports, said a press release.\n\n"
+            f"---\nTO CHECK / MISSING DATA & FLAGS:\n- None.\n"
+            f"<<<OUT_END | id: 02>>>\n"
+        )
+
+        # Pass 1: only T1 succeeds; T2 is missing so staging manifest stays on disk
+        ok1, fail1 = package_batch_output(block_t1, manifest_items, self.ledger)
+        self.assertEqual((ok1, fail1), (1, 1))
+        self.assertTrue((self.staging_batch / "batch_manifest.json").is_file())
+
+        with self.ledger._connect() as conn:
+            t1_row_before = dict(
+                conn.execute("SELECT output_dir, output_docx_path FROM pr_records WHERE ticket_id = ?;", (t1,)).fetchone()
+            )
+        t1_dirs_before = [p for p in self.ready.rglob("001_*") if p.is_dir()]
+        self.assertEqual(len(t1_dirs_before), 1)
+        self.assertEqual(len(list(t1_dirs_before[0].glob("*.png"))), 1)
+
+        # Pass 2: re-run same manifest with both T1 and T2 in output -> T1 must be skipped cleanly
+        ok2, fail2 = package_batch_output(block_t1 + "\n" + block_t2, manifest_items, self.ledger)
+        self.assertEqual((ok2, fail2), (1, 0))
+        self.assertFalse((self.staging_batch / "batch_manifest.json").is_file())
+
+        t1_dirs_after = [p for p in self.ready.rglob("001_*") if p.is_dir()]
+        self.assertEqual(len(t1_dirs_after), 1)
+        with self.ledger._connect() as conn:
+            t1_row_after = dict(
+                conn.execute("SELECT output_dir, output_docx_path FROM pr_records WHERE ticket_id = ?;", (t1,)).fetchone()
+            )
+        self.assertEqual(t1_row_before, t1_row_after)
+
+        # Missing on-disk unedited directory must be skipped without creating an empty story folder
+        t3 = self._ingest_text_pr(
+            uid=223,
+            slug="missing_dir",
+            subject="Teletalk launches rural 5G tower pilot",
+            body=(
+                "Teletalk Bangladesh Limited activated a Tk280 crore rural tower pilot on "
+                "22 November 2026 across 45 coastal upazilas to expand mobile broadband coverage."
+            ),
+        )
+        _, manifest_c = stage_batch_input(self.ledger.get_ready_prs())
+        shutil.rmtree(manifest_c[0]["unedited_dir"])
+        block_t3 = (
+            f"<<<OUT_START | id: 01 | ticket: {t3}>>>\n"
+            f"Teletalk launches Tk280 crore rural tower pilot\n\n"
+            f"DHAKA — Teletalk Bangladesh Limited activated a Tk280 crore rural tower pilot on "
+            f"22 November 2026 across 45 coastal upazilas, said a press release.\n\n"
+            f"---\nTO CHECK / MISSING DATA & FLAGS:\n- None.\n"
+            f"<<<OUT_END | id: 01>>>\n"
+        )
+        ok3, fail3 = package_batch_output(block_t3, manifest_c, self.ledger)
+        self.assertEqual((ok3, fail3), (0, 0))
+        self.assertEqual([p for p in self.ready.rglob("003_*") if p.is_dir()], [])
+
 
 if __name__ == "__main__":
     unittest.main()
