@@ -27,10 +27,10 @@
   --caution-dot: #b91c1c;
   --idle-dot: #737373;
 
-  --issue-bg: #fef7f7;
-  --issue-bg-hover: #fdeded;
-  --issue-bg-active: #fbe2e2;
-  --issue-border: #efcaca;
+  --issue-bg: #fee8e8;
+  --issue-bg-hover: #fdd8d8;
+  --issue-bg-active: #fbc9c9;
+  --issue-border: #e89c9c;
   --issue-accent: #dc2626;
 
   --focus-ring: #111111;
@@ -103,10 +103,10 @@
   --caution-dot: #991b1b;
   --idle-dot: #7b7263;
 
-  --issue-bg: #faf0ec;
-  --issue-bg-hover: #f5e5df;
-  --issue-bg-active: #eed8d0;
-  --issue-border: #e3c2b9;
+  --issue-bg: #f6dfda;
+  --issue-bg-hover: #efd0c9;
+  --issue-bg-active: #e7bfb7;
+  --issue-border: #d99588;
   --issue-accent: #b91c1c;
 
   --focus-ring: #26211a;
@@ -142,10 +142,10 @@
   --caution-dot: #b91c1c;
   --idle-dot: #68778a;
 
-  --issue-bg: #fef6f7;
-  --issue-bg-hover: #fceced;
-  --issue-bg-active: #f9e0e2;
-  --issue-border: #ecc8cc;
+  --issue-bg: #fde7ea;
+  --issue-bg-hover: #fbd7dc;
+  --issue-bg-active: #f8c6cd;
+  --issue-border: #e599a4;
   --issue-accent: #dc2626;
 
   --focus-ring: #1d4ed8;
@@ -181,11 +181,11 @@
   --caution-dot: #ef4444;
   --idle-dot: #7c7c88;
 
-  --issue-bg: rgba(239, 68, 68, 0.08);
-  --issue-bg-hover: rgba(239, 68, 68, 0.13);
-  --issue-bg-active: rgba(239, 68, 68, 0.18);
-  --issue-border: rgba(248, 113, 113, 0.28);
-  --issue-accent: #f87171;
+  --issue-bg: rgba(239, 68, 68, 0.16);
+  --issue-bg-hover: rgba(239, 68, 68, 0.23);
+  --issue-bg-active: rgba(239, 68, 68, 0.30);
+  --issue-border: rgba(248, 113, 113, 0.45);
+  --issue-accent: #ef4444;
 
   --focus-ring: #ededef;
   --selection-bg: #32323c;
@@ -220,10 +220,10 @@
   --caution-dot: #ef4444;
   --idle-dot: #7d8d9e;
 
-  --issue-bg: rgba(248, 113, 113, 0.08);
-  --issue-bg-hover: rgba(248, 113, 113, 0.13);
-  --issue-bg-active: rgba(248, 113, 113, 0.18);
-  --issue-border: rgba(248, 113, 113, 0.28);
+  --issue-bg: rgba(248, 113, 113, 0.16);
+  --issue-bg-hover: rgba(248, 113, 113, 0.23);
+  --issue-bg-active: rgba(248, 113, 113, 0.30);
+  --issue-border: rgba(248, 113, 113, 0.45);
   --issue-accent: #f87171;
 
   --focus-ring: #60a5fa;
@@ -259,9 +259,9 @@
   --caution-dot: #991b1b;
   --idle-dot: #525252;
 
-  --issue-bg: #fff1f2;
-  --issue-bg-hover: #ffe4e6;
-  --issue-bg-active: #fecdd3;
+  --issue-bg: #ffe0e3;
+  --issue-bg-hover: #ffcdd2;
+  --issue-bg-active: #ffb6be;
   --issue-border: #b91c1c;
   --issue-accent: #991b1b;
 
@@ -747,14 +747,15 @@ html, body {
 }
 .story-row.has-issue {
   background: var(--issue-bg);
-  box-shadow: inset 2px 0 0 var(--issue-accent);
+  border-bottom-color: var(--issue-border);
+  box-shadow: inset 3px 0 0 var(--issue-accent);
 }
 .story-row.has-issue:hover {
   background: var(--issue-bg-hover);
 }
 .story-row.has-issue.is-selected {
   background: var(--issue-bg-active);
-  box-shadow: inset 3px 0 0 var(--issue-accent);
+  box-shadow: inset 4px 0 0 var(--issue-accent);
 }
 
 .row-top {
@@ -1010,6 +1011,7 @@ html, body {
 .banner-caution {
   background: var(--issue-bg);
   border-color: var(--issue-border);
+  box-shadow: inset 3px 0 0 var(--issue-accent);
 }
 .banner-issue .banner-title,
 .banner-caution .banner-title {
