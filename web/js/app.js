@@ -526,12 +526,32 @@ async function boot() {
     setInterval(async () => {
       if (dom.appShell.hidden) return;
       try {
-        state.status = await api.status();
-        renderStatusBar(state.status);
+        const prev = state.status;
+        const next = await api.status();
+        state.status = next;
+        renderStatusBar(next);
+
+        const changed =
+          prev &&
+          (prev.queued_count !== next.queued_count ||
+            prev.ready_count !== next.ready_count ||
+            prev.needs_check_count !== next.needs_check_count ||
+            prev.published_count !== next.published_count);
+
+        if (changed && !state.inSettings) {
+          const wasQueued = state.selectedDetail && state.selectedDetail.status === "QUEUED";
+          await refreshStories({ keepSelection: true });
+          if (wasQueued && state.selectedId) {
+            const updatedRow = state.stories.find((s) => s.id === state.selectedId);
+            if (updatedRow && updatedRow.status !== "QUEUED") {
+              await selectStory(state.selectedId);
+            }
+          }
+        }
       } catch {
         // Ignore transient poll errors
       }
-    }, 25000);
+    }, 10000);
   } catch (err) {
     showToast(`Failed to connect: ${err.message}`);
   }
