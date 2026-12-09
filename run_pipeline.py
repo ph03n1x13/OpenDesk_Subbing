@@ -56,13 +56,18 @@ def _has_required_packages() -> bool:
 
 
 def ensure_venv_for_runtime() -> None:
-    """Re-exec inside `.venv` when required packages are missing in the active interpreter."""
+    """Prefer `.venv` whenever present; otherwise verify required packages in active Python."""
+    venv_py = _venv_python_path()
+    if (
+        venv_py.is_file()
+        and Path(sys.prefix).resolve() != VENV_DIR.resolve()
+        and os.environ.get("OPENDESK_VENV_REEXEC") != "1"
+    ):
+        env = {**os.environ, "OPENDESK_VENV_REEXEC": "1"}
+        res = subprocess.run([str(venv_py), *sys.argv], env=env, check=False)
+        sys.exit(res.returncode)
     if _has_required_packages():
         return
-    venv_py = _venv_python_path()
-    if venv_py.is_file() and Path(sys.executable).resolve() != venv_py.resolve():
-        res = subprocess.run([str(venv_py), *sys.argv], check=False)
-        sys.exit(res.returncode)
     _console(
         "ERROR: Missing required packages. Run `python3 run_pipeline.py --setup` first.",
         err=True,

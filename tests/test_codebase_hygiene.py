@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ast
+from pathlib import Path
+import subprocess
 import unittest
+from unittest.mock import patch
 
 from pipeline.config import Secrets
 from pipeline.utils import PROJECT_ROOT
+import run_pipeline
 from tests.harness import DeskHarness, make_docx_bytes
 
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -119,6 +123,21 @@ class CodebaseHygieneTests(unittest.TestCase):
             resp = client.post(f"/api/stories/{sid}/reedit", json={"instruction": "Shorten lead."})
             self.assertEqual(resp.status_code, 409)
             self.assertEqual(client.get(f"/api/stories/{sid}").json()["headline"], "Manual tab edit")
+
+    def test_ensure_venv_prefers_project_venv_even_when_global_packages_exist(self) -> None:
+        fake_res = subprocess.CompletedProcess(args=["venv-py"], returncode=0)
+        with (
+            patch.object(run_pipeline, "_has_required_packages", return_value=True),
+            patch.object(run_pipeline.sys, "prefix", "/usr"),
+            patch.dict(run_pipeline.os.environ, {}, clear=False),
+            patch.object(run_pipeline.subprocess, "run", return_value=fake_res) as mock_run,
+        ):
+            run_pipeline.os.environ.pop("OPENDESK_VENV_REEXEC", None)
+            if Path(run_pipeline._venv_python_path()).is_file():
+                with self.assertRaises(SystemExit) as ctx:
+                    run_pipeline.ensure_venv_for_runtime()
+                self.assertEqual(ctx.exception.code, 0)
+                self.assertEqual(mock_run.call_count, 1)
 
 
 if __name__ == "__main__":
