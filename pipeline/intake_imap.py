@@ -388,6 +388,7 @@ def _process_unseen_uid(
     store: DeskStore,
     seen_keys: set[str],
     ingest_fn: Callable[..., dict[str, Any]],
+    readonly: bool = True,
 ) -> str | None:
     """Process one unseen IMAP UID; return final disposition if ingested, else None."""
     filt_cfg = config["filtering"]
@@ -426,7 +427,8 @@ def _process_unseen_uid(
         log_event("MAIL_BLOCKED", f"{outer_sender} | {block_reason} | {subject}")
         return None
 
-    f_status, f_data = imap.uid("FETCH", uid_bytes, "(BODY.PEEK[])")
+    fetch_spec = "(BODY.PEEK[])" if readonly else "(BODY[])"
+    f_status, f_data = imap.uid("FETCH", uid_bytes, fetch_spec)
     full_payload = _first_fetch_payload(f_data) if f_status == "OK" else None
     if full_payload is None:
         return None
@@ -545,6 +547,7 @@ def poll_mailbox_impl(
                         imap=imap, uid_bytes=uid_bytes, imap_key=imap_key, hdr_payload=hdr_payload,
                         allowed_senders=allowed_senders, doc_exts=doc_exts, img_exts=img_exts,
                         config=config, store=store, seen_keys=seen_keys, ingest_fn=ingest_fn,
+                        readonly=readonly,
                     )
                     if disp_code == "ACCEPTED":
                         accepted_count += 1

@@ -33,7 +33,9 @@ export async function renderSettingsView(
       port: String(sec.imap_port || 993),
       email: sec.email_address || "",
       password: "",
+      clearPassword: false,
       folder: cfg.mailbox.imap_folder || "INBOX",
+      moveFolder: cfg.mailbox.optional_move_to_folder || "",
       pollInterval: String(cfg.mailbox.poll_interval_seconds),
       allowedSenders: (cfg.filtering.allowed_senders || []).join("\n"),
       blockedKw: (cfg.filtering.blocked_subject_keywords || []).join(", "),
@@ -46,7 +48,9 @@ export async function renderSettingsView(
     const cfg = data.config;
     aiDraft = {
       geminiKey: "",
+      clearGeminiKey: false,
       openrouterKey: "",
+      clearOpenrouterKey: false,
       deskPin: "",
       clearDeskPin: false,
       trigCount: String(cfg.batch_trigger.batch_trigger_count),
@@ -171,7 +175,26 @@ export async function renderSettingsView(
       placeholder: sec.imap_password_set ? "Password saved (leave blank to keep)" : "16-char App Password",
     });
     passInput.value = mailDraft.password;
-    passInput.addEventListener("input", () => { mailDraft.password = passInput.value; });
+    passInput.addEventListener("input", () => {
+      mailDraft.password = passInput.value;
+      if (passInput.value) {
+        mailDraft.clearPassword = false;
+        if (clearPassCb) clearPassCb.checked = false;
+      }
+    });
+
+    const clearPassCb = sec.imap_password_set
+      ? el("input", { id: "set-clear-imap-pass", type: "checkbox", checked: mailDraft.clearPassword })
+      : null;
+    if (clearPassCb) {
+      clearPassCb.addEventListener("change", () => {
+        mailDraft.clearPassword = clearPassCb.checked;
+        if (clearPassCb.checked) {
+          passInput.value = "";
+          mailDraft.password = "";
+        }
+      });
+    }
 
     const folderInput = el("input", {
       id: "set-imap-folder",
@@ -207,8 +230,21 @@ export async function renderSettingsView(
     });
     blockedKwInput.addEventListener("input", () => { mailDraft.blockedKw = blockedKwInput.value; });
 
+    const moveFolderInput = el("input", {
+      id: "set-move-folder",
+      className: "input",
+      type: "text",
+      placeholder: "e.g. Processed_PRs (leave blank to keep in inbox as read)",
+      value: mailDraft.moveFolder,
+      disabled: mailDraft.leaveUntouched,
+    });
+    moveFolderInput.addEventListener("input", () => { mailDraft.moveFolder = moveFolderInput.value; });
+
     const untouchedCb = el("input", { id: "set-leave-untouched", type: "checkbox", checked: mailDraft.leaveUntouched });
-    untouchedCb.addEventListener("change", () => { mailDraft.leaveUntouched = untouchedCb.checked; });
+    untouchedCb.addEventListener("change", () => {
+      mailDraft.leaveUntouched = untouchedCb.checked;
+      moveFolderInput.disabled = untouchedCb.checked;
+    });
 
     const fwdCb = el("input", { id: "set-inspect-fwd", type: "checkbox", checked: mailDraft.inspectFwd });
     fwdCb.addEventListener("change", () => { mailDraft.inspectFwd = fwdCb.checked; });
@@ -254,6 +290,7 @@ export async function renderSettingsView(
         nextCfg.mailbox.imap_folder = folderInput.value.trim() || "INBOX";
         nextCfg.mailbox.poll_interval_seconds = Math.max(15, Number(pollInput.value || 180));
         nextCfg.mailbox.leave_untouched_in_inbox = untouchedCb.checked;
+        nextCfg.mailbox.optional_move_to_folder = moveFolderInput.value.trim();
         nextCfg.filtering.allowed_senders = linesToList(allowedArea.value);
         nextCfg.filtering.blocked_subject_keywords = linesToList(blockedKwInput.value);
         nextCfg.filtering.inspect_forwarded_headers = fwdCb.checked;
@@ -267,6 +304,7 @@ export async function renderSettingsView(
         if (nextPort !== String(sec.imap_port || 993)) secUpdates.IMAP_PORT = nextPort;
         if (nextEmail !== (sec.email_address || "")) secUpdates.EMAIL_ADDRESS = nextEmail;
         if (passInput.value) secUpdates.EMAIL_PASSWORD = passInput.value;
+        else if (mailDraft.clearPassword) secUpdates.EMAIL_PASSWORD = "";
 
         data = await api.saveSettings({
           config: nextCfg,
@@ -293,6 +331,9 @@ export async function renderSettingsView(
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "set-imap-email", textContent: "Mailbox Email" }), emailInput),
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "set-imap-pass", textContent: "App Password" }), passInput)
       ),
+      clearPassCb
+        ? el("label", { className: "checkbox-row", for: "set-clear-imap-pass" }, clearPassCb, el("span", { textContent: "Clear saved mailbox password" }))
+        : null,
       el("div", { className: "field-row" },
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "set-imap-folder", textContent: "IMAP Folder" }), folderInput),
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "set-poll-interval", textContent: "Poll Interval (seconds)" }), pollInput)
@@ -306,6 +347,10 @@ export async function renderSettingsView(
         blockedKwInput
       ),
       el("label", { className: "checkbox-row", for: "set-leave-untouched" }, untouchedCb, el("span", { textContent: "Leave emails unread & untouched in inbox (BODY.PEEK read-only)" })),
+      el("div", { className: "field-group" },
+        el("label", { className: "field-label", for: "set-move-folder", textContent: "Optional Move-To IMAP Folder (active when read-only is unchecked)" }),
+        moveFolderInput
+      ),
       el("label", { className: "checkbox-row", for: "set-inspect-fwd" }, fwdCb, el("span", { textContent: "Inspect inner Forwarded-From headers against blacklists" })),
       errEl,
       el("div", { className: "form-actions" }, saveBtn, testBtn, testResult)
@@ -325,7 +370,26 @@ export async function renderSettingsView(
       placeholder: sec.gemini_key_set ? `Saved (${sec.gemini_key_hint}) — leave blank to keep` : "Paste Google AI Studio API key",
     });
     geminiInput.value = aiDraft.geminiKey;
-    geminiInput.addEventListener("input", () => { aiDraft.geminiKey = geminiInput.value; });
+    geminiInput.addEventListener("input", () => {
+      aiDraft.geminiKey = geminiInput.value;
+      if (geminiInput.value.trim()) {
+        aiDraft.clearGeminiKey = false;
+        if (clearGeminiCb) clearGeminiCb.checked = false;
+      }
+    });
+
+    const clearGeminiCb = sec.gemini_key_set
+      ? el("input", { id: "set-clear-gemini", type: "checkbox", checked: aiDraft.clearGeminiKey })
+      : null;
+    if (clearGeminiCb) {
+      clearGeminiCb.addEventListener("change", () => {
+        aiDraft.clearGeminiKey = clearGeminiCb.checked;
+        if (clearGeminiCb.checked) {
+          geminiInput.value = "";
+          aiDraft.geminiKey = "";
+        }
+      });
+    }
 
     const openrouterInput = el("input", {
       id: "set-openrouter-key",
@@ -335,7 +399,26 @@ export async function renderSettingsView(
       placeholder: sec.openrouter_key_set ? `Saved (${sec.openrouter_key_hint}) — leave blank to keep` : "Optional OpenRouter failover key",
     });
     openrouterInput.value = aiDraft.openrouterKey;
-    openrouterInput.addEventListener("input", () => { aiDraft.openrouterKey = openrouterInput.value; });
+    openrouterInput.addEventListener("input", () => {
+      aiDraft.openrouterKey = openrouterInput.value;
+      if (openrouterInput.value.trim()) {
+        aiDraft.clearOpenrouterKey = false;
+        if (clearOpenrouterCb) clearOpenrouterCb.checked = false;
+      }
+    });
+
+    const clearOpenrouterCb = sec.openrouter_key_set
+      ? el("input", { id: "set-clear-openrouter", type: "checkbox", checked: aiDraft.clearOpenrouterKey })
+      : null;
+    if (clearOpenrouterCb) {
+      clearOpenrouterCb.addEventListener("change", () => {
+        aiDraft.clearOpenrouterKey = clearOpenrouterCb.checked;
+        if (clearOpenrouterCb.checked) {
+          openrouterInput.value = "";
+          aiDraft.openrouterKey = "";
+        }
+      });
+    }
 
     const pinInput = el("input", {
       id: "set-desk-pin",
@@ -433,7 +516,9 @@ export async function renderSettingsView(
 
         const secUpdates = {};
         if (geminiInput.value.trim()) secUpdates.GEMINI_API_KEY = geminiInput.value.trim();
+        else if (aiDraft.clearGeminiKey) secUpdates.GEMINI_API_KEY = "";
         if (openrouterInput.value.trim()) secUpdates.OPENROUTER_API_KEY = openrouterInput.value.trim();
+        else if (aiDraft.clearOpenrouterKey) secUpdates.OPENROUTER_API_KEY = "";
         if (pinInput.value.trim()) secUpdates.DESK_PIN = pinInput.value.trim();
         else if (aiDraft.clearDeskPin) secUpdates.DESK_PIN = "";
 
@@ -458,10 +543,16 @@ export async function renderSettingsView(
         el("label", { className: "field-label", for: "set-gemini-key", textContent: "Gemini API Key (Google AI Studio)" }),
         geminiInput
       ),
+      clearGeminiCb
+        ? el("label", { className: "checkbox-row", for: "set-clear-gemini" }, clearGeminiCb, el("span", { textContent: "Clear saved Gemini API key" }))
+        : null,
       el("div", { className: "field-group" },
         el("label", { className: "field-label", for: "set-openrouter-key", textContent: "OpenRouter API Key (optional failover)" }),
         openrouterInput
       ),
+      clearOpenrouterCb
+        ? el("label", { className: "checkbox-row", for: "set-clear-openrouter" }, clearOpenrouterCb, el("span", { textContent: "Clear saved OpenRouter API key" }))
+        : null,
       el("div", { className: "field-row" },
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "set-batch-count", textContent: "Batch Trigger Count (PRs)" }), trigCount),
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "set-wait-min", textContent: "Max Wait Timeout (minutes)" }), waitMin)
@@ -490,17 +581,47 @@ export async function renderSettingsView(
   function buildStyleTab() {
     const form = el("form", { className: "settings-form" });
     const diag = data.diagnostics || {};
+    const isOverridden = Boolean(diag.style_guide_overridden);
     const area = el("textarea", { id: "set-style-guide", className: "textarea", rows: 20 });
     area.value = styleDraft;
     area.addEventListener("input", () => { styleDraft = area.value; });
 
     const errEl = el("p", { className: "form-error", hidden: true });
     const saveBtn = el("button", { className: "btn btn-primary", type: "submit", textContent: "Save Style Guide" });
+    const resetBtn = el("button", {
+      className: "btn btn-secondary",
+      type: "button",
+      textContent: "Reset to Default",
+      disabled: !isOverridden,
+      onClick: async () => {
+        errEl.hidden = true;
+        resetBtn.disabled = true;
+        saveBtn.disabled = true;
+        try {
+          data = await api.saveSettings({ reset_style_guide: true });
+          resetStyleDraft();
+          onToast("Restored default house style guide.");
+          render();
+        } catch (err) {
+          errEl.textContent = err.message;
+          errEl.hidden = false;
+          resetBtn.disabled = !isOverridden;
+        } finally {
+          saveBtn.disabled = false;
+        }
+      },
+    });
 
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       errEl.hidden = true;
+      if (!area.value.trim()) {
+        errEl.textContent = "Style guide cannot be empty. Click Reset to Default to restore house rules.";
+        errEl.hidden = false;
+        return;
+      }
       saveBtn.disabled = true;
+      resetBtn.disabled = true;
       try {
         data = await api.saveSettings({ style_guide: area.value });
         resetStyleDraft();
@@ -509,6 +630,7 @@ export async function renderSettingsView(
       } catch (err) {
         errEl.textContent = err.message;
         errEl.hidden = false;
+        resetBtn.disabled = !isOverridden;
       } finally {
         saveBtn.disabled = false;
       }
@@ -521,7 +643,7 @@ export async function renderSettingsView(
         el("span", { className: "field-hint", textContent: `Active source: ${diag.style_guide_source || "style_guide.md"}` })
       ),
       errEl,
-      el("div", { className: "form-actions" }, saveBtn)
+      el("div", { className: "form-actions" }, saveBtn, resetBtn)
     );
     return form;
   }

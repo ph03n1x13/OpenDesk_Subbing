@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from collections import deque
 import datetime
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 import httpx
@@ -190,23 +191,31 @@ def _is_content_or_parse_failure(result: LLMCallResult) -> bool:
     )
 
 
+def _is_valid_edited_item(edited: Any) -> bool:
+    if edited is None or not edited.headline.strip():
+        return False
+    return sum(len(p.split()) for p in edited.body_paragraphs) >= MIN_EDITED_WORDS
+
+
 def _apply_batch_results(
     result: LLMCallResult,
     slice_stories: list[dict[str, Any]],
     store: DeskStore,
-) -> tuple[int, int]:
+) -> tuple[int, int, list[dict[str, Any]]]:
     ok_count = 0
     fail_count = 0
+    deferred: list[dict[str, Any]] = []
+    defer_unreached = result.truncated and any(
+        _is_valid_edited_item(result.stories_by_ticket.get(st["id"])) for st in slice_stories
+    )
 
     for st in slice_stories:
         story_id = st["id"]
         edited = result.stories_by_ticket.get(story_id)
-        body_words = (
-            sum(len(p.split()) for p in edited.body_paragraphs)
-            if edited is not None
-            else 0
-        )
-        if edited is None or not edited.headline.strip() or body_words < MIN_EDITED_WORDS:
+        if not _is_valid_edited_item(edited):
+            if defer_unreached:
+                deferred.append(st)
+                continue
             fail_count += 1
             retries = store.increment_retry(story_id)
             log_event(
@@ -220,6 +229,7 @@ def _apply_batch_results(
                 store.log_activity("NEEDS_CHECK", f"{story_id}: {reason}", story_id=story_id)
             continue
 
+        assert edited is not None
         clean_paras = [p.strip() for p in edited.body_paragraphs if p.strip()]
         clean_stats = [s.strip() for s in edited.statistics if s.strip()]
         clean_flags = [f.strip() for f in edited.to_check if f.strip()]
@@ -253,7 +263,7 @@ def _apply_batch_results(
         log_event("STORY_READY", f"{story_id} -> {edited.headline.strip()[:80]}", also_print=True)
         ok_count += 1
 
-    return ok_count, fail_count
+    return ok_count, fail_count, deferred
 
 
 def run_pending_batches_if_triggered(
@@ -263,6 +273,8 @@ def run_pending_batches_if_triggered(
     store: DeskStore,
     force_flush: bool = False,
     transport: httpx.BaseTransport | None = None,
+    stop_event: threading.Event | None = None,
+    cooldown_fn: Callable[[float], bool] | None = None,
 ) -> dict[str, Any]:
     if not force_flush:
         rem_sec = _remaining_abort_backoff_seconds(store)
@@ -299,6 +311,8 @@ def run_pending_batches_if_triggered(
     call_idx = 0
 
     while pending_slices:
+        if stop_event is not None and stop_event.is_set():
+            break
         pr_slice = pending_slices.popleft()
         if call_idx > 0 and cooldown_sec > 0:
             log_event(
@@ -306,7 +320,14 @@ def run_pending_batches_if_triggered(
                 f"Sleeping {cooldown_sec:.0f}s before next slice ({len(pending_slices) + 1} remaining)",
                 also_print=True,
             )
-            time.sleep(cooldown_sec)
+            if cooldown_fn is not None:
+                if not cooldown_fn(cooldown_sec):
+                    break
+            elif stop_event is not None:
+                if stop_event.wait(cooldown_sec):
+                    break
+            else:
+                time.sleep(cooldown_sec)
         call_idx += 1
 
         total_words = sum(int(st.get("word_count") or 0) for st in pr_slice)
@@ -375,16 +396,23 @@ def run_pending_batches_if_triggered(
             _record_daily_flush_slot(store, matched_slot)
             slot_recorded = True
 
-        ok_cnt, fail_cnt = _apply_batch_results(result, pr_slice, store)
+        ok_cnt, fail_cnt, deferred = _apply_batch_results(result, pr_slice, store)
         total_edited += ok_cnt
         total_failed += fail_cnt
+        if deferred:
+            log_event(
+                "BATCH_TRUNC_REQUEUE",
+                f"Re-queuing {len(deferred)} unreached story(s) after MAX_TOKENS partial recovery",
+                also_print=True,
+            )
+            pending_slices.appendleft(deferred)
 
     return {
         "triggered": True,
         "edited": total_edited,
         "failed": total_failed,
         "reason": reason,
-        "error": last_error,
+        "error": last_error if total_failed > 0 else "",
     }
 
 
@@ -478,6 +506,8 @@ def run_cycle(
     skip_fetch: bool = False,
     force_flush: bool = False,
     transport: httpx.BaseTransport | None = None,
+    stop_event: threading.Event | None = None,
+    cooldown_fn: Callable[[float], bool] | None = None,
 ) -> dict[str, Any]:
     """Run one complete intake + conditional batch cycle."""
     fetched = 0
@@ -489,5 +519,7 @@ def run_cycle(
         store=store,
         force_flush=force_flush,
         transport=transport,
+        stop_event=stop_event,
+        cooldown_fn=cooldown_fn,
     )
     return {"fetched": fetched, **batch_res}

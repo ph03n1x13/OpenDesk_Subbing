@@ -36,7 +36,10 @@ export function buildStoryBanners({
       onClick: async () => {
         promoteSelfBtn.disabled = true;
         try {
-          const updated = await api.patchStory(story.id, { status: "QUEUED" });
+          const updated = await api.patchStory(story.id, {
+            status: "QUEUED",
+            expected_revision: story.revision,
+          });
           onToast(`Promoted ${story.id} to edit queue.`);
           onStoryUpdated(updated);
           onRefreshAll();
@@ -158,7 +161,11 @@ export function buildStoryBanners({
         }
         salvageBtn.disabled = true;
         try {
-          const updated = await api.patchStory(story.id, { raw_text: text, status: "QUEUED" });
+          const updated = await api.patchStory(story.id, {
+            raw_text: text,
+            status: "QUEUED",
+            expected_revision: story.revision,
+          });
           setSalvageText("");
           onToast("Recovered text saved and queued for editing.");
           onStoryUpdated(updated);

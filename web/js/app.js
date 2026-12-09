@@ -336,15 +336,26 @@ function mountStoryDetail(detail) {
   state.storyController = renderStoryWorkspace(dom.workspacePane, detail, {
     onStoryUpdated: (updated, opts = {}) => {
       const idx = state.stories.findIndex((s) => s.id === updated.id);
+      const nextUnchecked = countUncheckedFlags(updated);
+      let flagBucketChanged = false;
       if (idx !== -1) {
+        const prevUnchecked = state.stories[idx].unchecked_flag_count || 0;
+        flagBucketChanged = (prevUnchecked > 0) !== (nextUnchecked > 0);
         state.stories[idx] = {
           ...state.stories[idx],
           headline: updated.headline,
           status: updated.status,
           editor_edited: updated.editor_edited,
-          unchecked_flag_count: countUncheckedFlags(updated),
+          revision: updated.revision,
+          unchecked_flag_count: nextUnchecked,
         };
         renderStoryList();
+      }
+      if (flagBucketChanged) {
+        api.status().then((st) => {
+          state.status = st;
+          renderStatusBar(st);
+        }).catch(() => {});
       }
       // Guard against stale async callbacks (e.g. slow re-edit finishing after switching stories)
       if (updated.id !== state.selectedId) return;
@@ -610,9 +621,15 @@ dom.btnFlush.addEventListener("click", async () => {
   dom.btnFlush.disabled = true;
   try {
     const res = await api.flushQueue();
-    if (res.error) showToast(`Batch failed: ${res.error}`);
-    else if (res.triggered === false && res.reason) showToast(res.reason);
-    else showToast(`Edited ${res.edited || 0} story(s).`);
+    if (res.failed > 0 && res.edited > 0) {
+      showToast(`Edited ${res.edited} story(s); ${res.failed} failed${res.error ? ` (${res.error})` : ""}.`);
+    } else if (res.error) {
+      showToast(`Batch failed: ${res.error}`);
+    } else if (res.triggered === false && res.reason) {
+      showToast(res.reason);
+    } else {
+      showToast(`Edited ${res.edited || 0} story(s).`);
+    }
     await refreshAll();
   } catch (err) {
     showToast(err.message);
@@ -715,18 +732,34 @@ function startPolling() {
 
       const changed =
         prev &&
-        (prev.queued_count !== next.queued_count ||
+        (prev.state_token !== next.state_token ||
+          prev.queued_count !== next.queued_count ||
           prev.ready_count !== next.ready_count ||
           prev.needs_check_count !== next.needs_check_count ||
           prev.published_count !== next.published_count);
 
       if (changed && !state.inSettings) {
-        const wasQueued = state.selectedDetail && state.selectedDetail.status === "QUEUED";
+        const prevDetail = state.selectedDetail;
         await refreshStories({ keepSelection: true });
-        if (wasQueued && state.selectedId) {
+        if (prevDetail && state.selectedId && prevDetail.id === state.selectedId) {
           const updatedRow = state.stories.find((s) => s.id === state.selectedId);
-          if (updatedRow && updatedRow.status !== "QUEUED") {
-            await selectStory(state.selectedId);
+          if (updatedRow) {
+            const prevRelated = (prevDetail.related_stories || []).length;
+            const prevPhotos = (prevDetail.attachments || []).filter((a) => a.role === "photo").length;
+            const metaChanged =
+              updatedRow.related_count !== prevRelated ||
+              updatedRow.photo_count !== prevPhotos;
+            const copyOrStatusChanged =
+              updatedRow.status !== prevDetail.status ||
+              (updatedRow.revision && prevDetail.revision && updatedRow.revision !== prevDetail.revision);
+            const editorDirty = Boolean(state.storyController && state.storyController.isDirty());
+
+            if (metaChanged && !copyOrStatusChanged) {
+              if (editorDirty && state.storyController) await state.storyController.flush();
+              await selectStory(state.selectedId);
+            } else if ((metaChanged || copyOrStatusChanged) && !editorDirty) {
+              await selectStory(state.selectedId);
+            }
           }
         }
       }

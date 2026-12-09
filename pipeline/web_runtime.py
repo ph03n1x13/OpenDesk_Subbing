@@ -212,15 +212,41 @@ class DeskRuntime:
     def run_worker(self, label: str, fn: Any) -> dict[str, Any]:
         if not self.worker_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="Desk worker is currently busy; try again in a moment.")
+        proc_lock = ProcessLock()
+        if not proc_lock.acquire():
+            self.worker_lock.release()
+            raise HTTPException(status_code=409, detail="Another OpenDesk process holds the lock.")
+
+        held = {"worker": True, "proc": True}
+
+        def cooldown_fn(seconds: float) -> bool:
+            """Release locks during inter-slice cooldown sleep so UI actions never block for 65s."""
+            self.worker_state["state"] = "cooldown"
+            if held["proc"]:
+                proc_lock.release()
+                held["proc"] = False
+            if held["worker"]:
+                self.worker_lock.release()
+                held["worker"] = False
+            if self.stop_event.wait(seconds):
+                return False
+            if not self.worker_lock.acquire(timeout=10.0):
+                return False
+            held["worker"] = True
+            if not proc_lock.acquire():
+                self.worker_lock.release()
+                held["worker"] = False
+                return False
+            held["proc"] = True
+            self.worker_state["state"] = label
+            return True
+
         self.worker_state["state"] = label
         self.worker_state["last_error"] = ""
         try:
-            with ProcessLock() as acquired:
-                if not acquired:
-                    raise HTTPException(status_code=409, detail="Another OpenDesk process holds the lock.")
-                res = fn()
-                self.worker_state["last_run_at"] = now_iso()
-                return res
+            res = fn(cooldown_fn)
+            self.worker_state["last_run_at"] = now_iso()
+            return res
         except HTTPException:
             raise
         except Exception as exc:
@@ -229,7 +255,10 @@ class DeskRuntime:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         finally:
             self.worker_state["state"] = "idle"
-            self.worker_lock.release()
+            if held["proc"]:
+                proc_lock.release()
+            if held["worker"]:
+                self.worker_lock.release()
 
     def _poller_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -246,22 +275,53 @@ class DeskRuntime:
                 allow_imap = (not self.skip_fetch) and secrets.has_valid_imap()
                 if allow_imap or self.store.get_queued_stories():
                     if self.worker_lock.acquire(blocking=False):
-                        self.worker_state["state"] = "polling" if allow_imap else "editing"
-                        try:
-                            with ProcessLock() as acquired:
-                                if acquired:
-                                    run_cycle(
-                                        config=cfg,
-                                        secrets=secrets,
-                                        store=self.store,
-                                        skip_fetch=not allow_imap,
-                                        force_flush=False,
-                                        transport=self.llm_transport,
-                                    )
-                                    self.worker_state["last_run_at"] = now_iso()
-                        finally:
-                            self.worker_state["state"] = "idle"
+                        proc_lock = ProcessLock()
+                        held = {"worker": True, "proc": proc_lock.acquire()}
+                        if not held["proc"]:
                             self.worker_lock.release()
+                        else:
+                            label = "polling" if allow_imap else "editing"
+                            self.worker_state["state"] = label
+
+                            def _poll_cooldown(seconds: float) -> bool:
+                                self.worker_state["state"] = "idle"
+                                if held["proc"]:
+                                    proc_lock.release()
+                                    held["proc"] = False
+                                if held["worker"]:
+                                    self.worker_lock.release()
+                                    held["worker"] = False
+                                if self.stop_event.wait(seconds):
+                                    return False
+                                if not self.worker_lock.acquire(blocking=False):
+                                    return False
+                                held["worker"] = True
+                                if not proc_lock.acquire():
+                                    self.worker_lock.release()
+                                    held["worker"] = False
+                                    return False
+                                held["proc"] = True
+                                self.worker_state["state"] = "editing"
+                                return True
+
+                            try:
+                                run_cycle(
+                                    config=cfg,
+                                    secrets=secrets,
+                                    store=self.store,
+                                    skip_fetch=not allow_imap,
+                                    force_flush=False,
+                                    transport=self.llm_transport,
+                                    stop_event=self.stop_event,
+                                    cooldown_fn=_poll_cooldown,
+                                )
+                                self.worker_state["last_run_at"] = now_iso()
+                            finally:
+                                self.worker_state["state"] = "idle"
+                                if held["proc"]:
+                                    proc_lock.release()
+                                if held["worker"]:
+                                    self.worker_lock.release()
             except Exception as exc:
                 self.worker_state["last_error"] = str(exc)
                 log_event("POLLER_ERR", f"Background poll error: {exc}")

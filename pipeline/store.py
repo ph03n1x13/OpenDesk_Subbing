@@ -13,6 +13,7 @@ import datetime
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Iterator
 
 from .dedup import (
@@ -24,7 +25,15 @@ from .dedup import (
     shingle_containment,
 )
 from .extractor import detect_language
-from .store_schema import VALID_STATUSES, _loads_list, _row_to_story_dict, init_database
+from .store_schema import (
+    StoryConflictError,
+    VALID_STATUSES,
+    _loads_list,
+    _row_to_story_dict,
+    count_story_flags,
+    init_database,
+    sql_has_unchecked_flags,
+)
 from .utils import (
     find_blob_path,
     get_paths,
@@ -42,13 +51,46 @@ class DeskStore:
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path if db_path is not None else get_paths().db_file
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
         self._init_db()
+
+    def _open_connection(self, *, isolation_level: str | None = "") -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=isolation_level)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.create_function("has_unchecked_flags", 2, sql_has_unchecked_flags, deterministic=True)
+        return conn
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Execute multiple store operations atomically on a single write connection."""
+        active = getattr(self._local, "conn", None)
+        if active is not None:
+            yield active
+            return
+        conn = self._open_connection(isolation_level=None)
+        conn.execute("BEGIN IMMEDIATE;")
+        self._local.conn = conn
+        try:
+            yield conn
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            self._local.conn = None
+            conn.close()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON;")
+        active = getattr(self._local, "conn", None)
+        if active is not None:
+            yield active
+            return
+        conn = self._open_connection()
         try:
             yield conn
             conn.commit()
@@ -528,7 +570,10 @@ class DeskStore:
             "inbox": "s.status IN ('READY', 'NEEDS_CHECK', 'QUEUED')",
             "ready": "s.status = 'READY'",
             "queued": "s.status = 'QUEUED'",
-            "needs_check": "s.status IN ('NEEDS_CHECK', 'RELATED')",
+            "needs_check": (
+                "(s.status IN ('NEEDS_CHECK', 'RELATED') "
+                "OR (s.status = 'READY' AND has_unchecked_flags(s.flags_json, s.checked_flags_json) = 1))"
+            ),
             "published": "s.status = 'PUBLISHED'",
             "archived": "s.status = 'ARCHIVED'",
         }
@@ -564,13 +609,7 @@ class DeskStore:
     def _hydrate_story_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for r in rows:
-            flags = _loads_list(r["flags_json"])
-            checked = set(_loads_list(r["checked_flags_json"]))
-            real_flags = [
-                f for f in flags
-                if str(f).strip() and not str(f).strip().lower().startswith("none:")
-            ]
-            unchecked = sum(1 for idx, f in enumerate(flags) if idx not in checked and f in real_flags)
+            flag_cnt, unchecked = count_story_flags(r["flags_json"], r["checked_flags_json"])
             results.append(
                 {
                     "id": r["id"],
@@ -589,8 +628,9 @@ class DeskStore:
                     "subhead": r["subhead"],
                     "quarantine_reason": r["quarantine_reason"],
                     "editor_edited": bool(r["editor_edited"]),
+                    "revision": int(r["revision"]),
                     "photo_count": int(r["photo_count"]),
-                    "flag_count": len(real_flags),
+                    "flag_count": flag_cnt,
                     "unchecked_flag_count": unchecked,
                     "related_count": int(r["related_count"]),
                     "created_at": r["created_at"],
@@ -616,8 +656,8 @@ class DeskStore:
                 s.source_type, s.sender, s.subject, s.received_at,
                 s.primary_filename, s.detected_language, s.word_count,
                 s.headline, s.subhead, s.flags_json, s.checked_flags_json,
-                s.quarantine_reason, s.editor_edited, s.created_at, s.edited_at,
-                s.published_at, s.updated_at,
+                s.quarantine_reason, s.editor_edited, s.revision,
+                s.created_at, s.edited_at, s.published_at, s.updated_at,
                 (SELECT COUNT(*) FROM story_attachments a WHERE a.story_id = s.id AND a.role = 'photo') AS photo_count,
                 (SELECT COUNT(*) FROM stories r WHERE r.related_to_id = s.id) AS related_count
             FROM stories s
@@ -740,6 +780,7 @@ class DeskStore:
                     checked_flags_json = '[]',
                     editor_edited = 0,
                     retry_count = 0,
+                    revision = revision + 1,
                     llm_provider = ?,
                     llm_model = ?,
                     edited_at = ?,
@@ -773,11 +814,12 @@ class DeskStore:
         checked_flags: list[int] | None = None,
         raw_text: str | None = None,
         status: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any] | None:
         if status is not None and status not in VALID_STATUSES:
             raise ValueError(f"Invalid status: {status!r}")
 
-        sets: list[str] = ["updated_at = ?"]
+        sets: list[str] = ["updated_at = ?", "revision = revision + 1"]
         params: list[Any] = [now_iso()]
         copy_changed = False
 
@@ -832,14 +874,31 @@ class DeskStore:
                 sets.append("quarantine_reason = ''")
                 sets.append("retry_count = 0")
 
+        where_sql = "id = ?"
         params.append(story_id)
+        if expected_revision is not None:
+            where_sql += " AND revision = ?"
+            params.append(int(expected_revision))
+
+        conflict = False
         with self._connect() as conn:
             cur = conn.execute(
-                f"UPDATE stories SET {', '.join(sets)} WHERE id = ?",
+                f"UPDATE stories SET {', '.join(sets)} WHERE {where_sql}",
                 params,
             )
             if cur.rowcount == 0:
-                return None
+                if expected_revision is not None:
+                    exists = conn.execute(
+                        "SELECT 1 FROM stories WHERE id = ?", (story_id,)
+                    ).fetchone()
+                    if exists is not None:
+                        conflict = True
+                    else:
+                        return None
+                else:
+                    return None
+        if conflict:
+            raise StoryConflictError(story_id, self.get_story_detail(story_id))
         return self.get_story_detail(story_id)
 
     def increment_retry(self, story_id: str) -> int:
@@ -1011,10 +1070,33 @@ class DeskStore:
                 "SELECT COUNT(*) AS cnt FROM seen_emails WHERE disposition = 'SKIPPED_DUP' AND substr(created_at, 1, 10) = ?",
                 (today,),
             ).fetchone()["cnt"]
+            needs_check_total = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM stories s
+                WHERE s.status IN ('NEEDS_CHECK', 'RELATED')
+                   OR (s.status = 'READY' AND has_unchecked_flags(s.flags_json, s.checked_flags_json) = 1)
+                """
+            ).fetchone()["cnt"]
             needs_check_today = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM stories WHERE status IN ('NEEDS_CHECK', 'RELATED') AND day_date = ?",
+                """
+                SELECT COUNT(*) AS cnt
+                FROM stories s
+                WHERE (s.status IN ('NEEDS_CHECK', 'RELATED')
+                       OR (s.status = 'READY' AND has_unchecked_flags(s.flags_json, s.checked_flags_json) = 1))
+                  AND s.day_date = ?
+                """,
                 (today,),
             ).fetchone()["cnt"]
+            state_meta = conn.execute(
+                """
+                SELECT COUNT(*) AS story_cnt,
+                       COALESCE(MAX(updated_at), '') AS max_upd,
+                       COALESCE(SUM(revision), 0) AS sum_rev,
+                       (SELECT COUNT(*) FROM story_attachments) AS att_cnt
+                FROM stories
+                """
+            ).fetchone()
             batches_today = conn.execute(
                 """
                 SELECT COUNT(*) AS calls,
@@ -1034,6 +1116,11 @@ class DeskStore:
             except ValueError:
                 oldest_wait_min = 0.0
 
+        state_token = (
+            f"{int(state_meta['story_cnt'])}:{int(state_meta['sum_rev'])}:"
+            f"{int(state_meta['att_cnt'])}:{state_meta['max_upd']}"
+        )
+
         return {
             "date": today,
             "queued_count": int(queued["cnt"]),
@@ -1041,8 +1128,7 @@ class DeskStore:
             "oldest_wait_minutes": round(oldest_wait_min, 1),
             "ready_count": counts_by_status.get("READY", 0),
             "published_count": counts_by_status.get("PUBLISHED", 0),
-            "needs_check_count": counts_by_status.get("NEEDS_CHECK", 0)
-            + counts_by_status.get("RELATED", 0),
+            "needs_check_count": int(needs_check_total),
             "inbox_count": counts_by_status.get("READY", 0)
             + counts_by_status.get("NEEDS_CHECK", 0)
             + counts_by_status.get("QUEUED", 0),
@@ -1052,4 +1138,5 @@ class DeskStore:
             "api_calls_today": int(batches_today["calls"]),
             "est_input_tokens_today": int(batches_today["in_tok"]),
             "est_output_tokens_today": int(batches_today["out_tok"]),
+            "state_token": state_token,
         }

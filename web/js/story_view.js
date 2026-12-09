@@ -168,6 +168,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
           headline: snapHeadline,
           subhead: snapSubhead,
           body_paragraphs: paras,
+          expected_revision: story.revision,
         });
         savedRev = snapRev;
         if (rev === snapRev) {
@@ -225,14 +226,36 @@ export function renderStoryWorkspace(container, story, callbacks) {
 
   async function togglePublished() {
     if (dirty || saving) await saveEditsNow();
+    if (dirty) return;
     const nextStatus = story.status === "PUBLISHED" ? "READY" : "PUBLISHED";
     try {
-      const updated = await api.patchStory(story.id, { status: nextStatus });
+      const updated = await api.patchStory(story.id, {
+        status: nextStatus,
+        expected_revision: story.revision,
+      });
       onToast(nextStatus === "PUBLISHED" ? "Marked published." : "Moved back to Ready.");
       onStoryUpdated(updated);
       onRefreshAll();
     } catch (err) {
       onToast(err.message);
+    }
+  }
+
+  function triggerDownload(url) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "";
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }
+
+  async function handleExportClick(e, url) {
+    if (!dirty && !saving && !pendingSave) return;
+    e.preventDefault();
+    await saveEditsNow();
+    if (!dirty && !destroyed) {
+      triggerDownload(url);
     }
   }
 
@@ -330,21 +353,25 @@ export function renderStoryWorkspace(container, story, callbacks) {
         })
       : null;
 
+    const docxUrl = api.docxUrl(story.id);
     const docxLink =
       story.status === "READY" || story.status === "PUBLISHED"
         ? el("a", {
             className: "btn btn-ghost",
-            href: api.docxUrl(story.id),
+            href: docxUrl,
             download: "",
             textContent: ".docx",
+            onClick: (e) => handleExportClick(e, docxUrl),
           })
         : null;
 
+    const zipUrl = api.zipUrl(story.id);
     const zipLink = el("a", {
       className: "btn btn-ghost",
-      href: api.zipUrl(story.id),
+      href: zipUrl,
       download: "",
       textContent: ".zip",
+      onClick: (e) => handleExportClick(e, zipUrl),
     });
 
     let confirmDelete = false;
@@ -671,12 +698,17 @@ export function renderStoryWorkspace(container, story, callbacks) {
           try {
             const updated = await api.patchStory(story.id, {
               checked_flags: Array.from(draftCheckedFlags),
+              expected_revision: story.revision,
             });
             if (!destroyed) {
               story = updated;
               onStoryUpdated(updated, { quiet: true });
             }
           } catch (err) {
+            if (cb.checked) draftCheckedFlags.delete(origIdx);
+            else draftCheckedFlags.add(origIdx);
+            cb.checked = !cb.checked;
+            row.classList.toggle("is-checked", cb.checked);
             onToast(err.message);
           }
         });

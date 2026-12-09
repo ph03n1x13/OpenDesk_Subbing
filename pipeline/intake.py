@@ -8,6 +8,7 @@ upload ingestion (`intake_upload.py`).
 
 from __future__ import annotations
 
+from filelock import FileLock
 import imaplib
 from pathlib import Path
 import tempfile
@@ -46,6 +47,7 @@ from .intake_imap import (
 from .intake_upload import (
     MAX_ZIP_BYTES,
     MAX_ZIP_FILES,
+    UploadTooLargeError,
     _expand_uploaded_files,
     _normalize_stem,
     ingest_uploaded_pr_impl,
@@ -54,6 +56,7 @@ from .store import DeskStore
 from .utils import (
     atomic_write_bytes,
     atomic_write_text,
+    get_paths,
     log_event,
     now_iso,
     safe_filename,
@@ -67,6 +70,7 @@ __all__ = [
     "MAX_ZIP_BYTES",
     "MAX_ZIP_FILES",
     "UID_IN_FETCH_RE",
+    "UploadTooLargeError",
     "decode_mime_header",
     "extract_email_addr",
     "extract_email_body",
@@ -82,37 +86,60 @@ __all__ = [
 _INGEST_LOCK = threading.Lock()
 
 
-def _attach_files_to_story(
-    store: DeskStore,
-    story_id: str,
+def _prepare_saved_blobs(
     doc_items: list[dict[str, Any]],
     photo_items: list[dict[str, Any]],
-) -> None:
+) -> list[dict[str, Any]]:
+    """Persist binary attachments to `blobs/` on disk before starting any DB write transaction."""
+    prepared: list[dict[str, Any]] = []
     for doc in doc_items:
         data: bytes = doc["bytes"]
         fname: str = doc["filename"]
         digest, _ = save_blob(data, Path(fname).suffix.lower())
-        store.add_attachment(
-            story_id,
-            role="source_doc",
-            original_filename=fname,
-            mime_type=doc.get("mime_type") or _guess_mime(fname),
-            sha256=digest,
-            size_bytes=len(data),
+        prepared.append(
+            {
+                "role": "source_doc",
+                "original_filename": fname,
+                "mime_type": doc.get("mime_type") or _guess_mime(fname),
+                "sha256": digest,
+                "size_bytes": len(data),
+                "width_px": None,
+                "height_px": None,
+            }
         )
     for photo in photo_items:
         data = photo["bytes"]
         fname = photo["filename"]
         digest, _ = save_blob(data, Path(fname).suffix.lower())
+        prepared.append(
+            {
+                "role": "photo",
+                "original_filename": fname,
+                "mime_type": photo.get("mime_type") or _guess_mime(fname, "image/jpeg"),
+                "sha256": digest,
+                "size_bytes": len(data),
+                "width_px": photo.get("width_px"),
+                "height_px": photo.get("height_px"),
+            }
+        )
+    return prepared
+
+
+def _attach_prepared_blobs(
+    store: DeskStore,
+    story_id: str,
+    prepared_blobs: list[dict[str, Any]],
+) -> None:
+    for item in prepared_blobs:
         store.add_attachment(
             story_id,
-            role="photo",
-            original_filename=fname,
-            mime_type=photo.get("mime_type") or _guess_mime(fname, "image/jpeg"),
-            sha256=digest,
-            size_bytes=len(data),
-            width_px=photo.get("width_px"),
-            height_px=photo.get("height_px"),
+            role=item["role"],
+            original_filename=item["original_filename"],
+            mime_type=item["mime_type"],
+            sha256=item["sha256"],
+            size_bytes=item["size_bytes"],
+            width_px=item["width_px"],
+            height_px=item["height_px"],
         )
 
 
@@ -185,6 +212,7 @@ def _quarantine_unreadable_bundle(
     clean_body_note: str,
     docs: list[dict[str, Any]],
     photos: list[dict[str, Any]],
+    prepared_blobs: list[dict[str, Any]],
     outcome: SelectionOutcome,
     record_email: Callable[[str, str | None], None],
 ) -> dict[str, Any]:
@@ -232,7 +260,7 @@ def _quarantine_unreadable_bundle(
         raw_text="",
         quarantine_reason=quarantine_reason,
     )
-    _attach_files_to_story(store, story_id, docs, photos)
+    _attach_prepared_blobs(store, story_id, prepared_blobs)
     record_email("NEEDS_CHECK", story_id)
     store.log_activity("NEEDS_CHECK", f"{story_id} quarantined: {quarantine_reason}", story_id=story_id)
     log_event("NEEDS_CHECK", f"Quarantined '{fallback_subj}' -> {story_id} ({quarantine_reason})", also_print=True)
@@ -292,8 +320,7 @@ def _handle_same_event_bundle(
     norm_sha: str,
     shingles: list[str],
     anchors: dict[str, list[str]],
-    docs: list[dict[str, Any]],
-    photos: list[dict[str, Any]],
+    prepared_blobs: list[dict[str, Any]],
     record_email: Callable[[str, str | None], None],
 ) -> dict[str, Any]:
     story_id, seq_num, day_date = store.allocate_ticket_id()
@@ -319,7 +346,7 @@ def _handle_same_event_bundle(
         shingles=shingles,
         anchors=anchors,
     )
-    _attach_files_to_story(store, story_id, docs, photos)
+    _attach_prepared_blobs(store, story_id, prepared_blobs)
     record_email("SAME_EVENT_CHECK", story_id)
     store.log_activity(
         "SAME_EVENT",
@@ -351,8 +378,8 @@ def _queue_unique_bundle(
     norm_sha: str,
     shingles: list[str],
     anchors: dict[str, list[str]],
-    docs: list[dict[str, Any]],
-    photos: list[dict[str, Any]],
+    photos_count: int,
+    prepared_blobs: list[dict[str, Any]],
     record_email: Callable[[str, str | None], None],
 ) -> dict[str, Any]:
     story_id, seq_num, day_date = store.allocate_ticket_id()
@@ -382,16 +409,16 @@ def _queue_unique_bundle(
         shingles=shingles,
         anchors=anchors,
     )
-    _attach_files_to_story(store, story_id, docs, photos)
+    _attach_prepared_blobs(store, story_id, prepared_blobs)
     record_email("ACCEPTED", story_id)
     store.log_activity(
         "QUEUED_PR",
-        f"{story_id} | {selected_orig_name} [{selected.language.upper()}, {selected.word_count}w, {len(photos)} photo(s)]",
+        f"{story_id} | {selected_orig_name} [{selected.language.upper()}, {selected.word_count}w, {photos_count} photo(s)]",
         story_id=story_id,
     )
     log_event(
         "QUEUED_PR",
-        f"{story_id} | {selected_orig_name} [{selected.language.upper()}, {selected.word_count}w, {len(photos)} photo(s)] | from {outer_sender}",
+        f"{story_id} | {selected_orig_name} [{selected.language.upper()}, {selected.word_count}w, {photos_count} photo(s)] | from {outer_sender}",
         also_print=True,
     )
     return {"disposition": "ACCEPTED", "story_id": story_id}
@@ -439,14 +466,20 @@ def ingest_bundle(
         intake_cfg=intake_cfg, bt_cfg=bt_cfg,
     )
 
-    with _INGEST_LOCK:
+    ingest_lock_path = get_paths().state_dir / "ingest.lock"
+    ingest_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    cross_proc_lock = FileLock(str(ingest_lock_path), timeout=30.0)
+
+    with _INGEST_LOCK, cross_proc_lock:
         if selected is None:
-            return _quarantine_unreadable_bundle(
-                store=store, source_type=source_type, outer_sender=outer_sender,
-                forwarded_sender=forwarded_sender, subject=subject, recv_ts=recv_ts,
-                clean_body_note=clean_body_note, docs=docs, photos=photos,
-                outcome=outcome, record_email=_record_email,
-            )
+            prepared_blobs = _prepare_saved_blobs(docs, photos) if (docs or photos) else []
+            with store.transaction():
+                return _quarantine_unreadable_bundle(
+                    store=store, source_type=source_type, outer_sender=outer_sender,
+                    forwarded_sender=forwarded_sender, subject=subject, recv_ts=recv_ts,
+                    clean_body_note=clean_body_note, docs=docs, photos=photos,
+                    prepared_blobs=prepared_blobs, outcome=outcome, record_email=_record_email,
+                )
 
         effective_subject = (
             subject.strip()
@@ -460,31 +493,41 @@ def ingest_bundle(
         )
 
         if decision.kind == "EXACT_OR_FORMAT_DUP" and decision.matched_ticket_id:
-            return _handle_duplicate_bundle(
-                store=store, decision=decision, dedup_cfg=dedup_cfg,
-                outer_sender=outer_sender, selected_orig_name=selected_orig_name,
-                photos=photos, record_email=_record_email,
-            )
+            # Pre-save photo blobs before entering DB write transaction when rescue is active
+            if (
+                bool(dedup_cfg.get("rescue_new_photos_from_duplicates", True))
+                and photos
+                and decision.matched_status != "DELETED"
+            ):
+                _prepare_saved_blobs([], photos)
+            with store.transaction():
+                return _handle_duplicate_bundle(
+                    store=store, decision=decision, dedup_cfg=dedup_cfg,
+                    outer_sender=outer_sender, selected_orig_name=selected_orig_name,
+                    photos=photos, record_email=_record_email,
+                )
 
-        if decision.kind == "SAME_EVENT_DIFF_ANGLE" and decision.matched_ticket_id:
-            return _handle_same_event_bundle(
-                store=store, decision=decision, source_type=source_type,
-                outer_sender=outer_sender, forwarded_sender=forwarded_sender,
-                effective_subject=effective_subject, recv_ts=recv_ts,
-                selected=selected, selected_orig_name=selected_orig_name,
+        prepared_blobs = _prepare_saved_blobs(docs, photos)
+        with store.transaction():
+            if decision.kind == "SAME_EVENT_DIFF_ANGLE" and decision.matched_ticket_id:
+                return _handle_same_event_bundle(
+                    store=store, decision=decision, source_type=source_type,
+                    outer_sender=outer_sender, forwarded_sender=forwarded_sender,
+                    effective_subject=effective_subject, recv_ts=recv_ts,
+                    selected=selected, selected_orig_name=selected_orig_name,
+                    clean_body_note=clean_body_note, body_used_as_pr=body_used_as_pr,
+                    norm_sha=norm_sha, shingles=shingles, anchors=anchors,
+                    prepared_blobs=prepared_blobs, record_email=_record_email,
+                )
+
+            return _queue_unique_bundle(
+                store=store, source_type=source_type, outer_sender=outer_sender,
+                forwarded_sender=forwarded_sender, effective_subject=effective_subject,
+                recv_ts=recv_ts, selected=selected, selected_orig_name=selected_orig_name,
                 clean_body_note=clean_body_note, body_used_as_pr=body_used_as_pr,
-                norm_sha=norm_sha, shingles=shingles, anchors=anchors,
-                docs=docs, photos=photos, record_email=_record_email,
+                intake_cfg=intake_cfg, norm_sha=norm_sha, shingles=shingles, anchors=anchors,
+                photos_count=len(photos), prepared_blobs=prepared_blobs, record_email=_record_email,
             )
-
-        return _queue_unique_bundle(
-            store=store, source_type=source_type, outer_sender=outer_sender,
-            forwarded_sender=forwarded_sender, effective_subject=effective_subject,
-            recv_ts=recv_ts, selected=selected, selected_orig_name=selected_orig_name,
-            clean_body_note=clean_body_note, body_used_as_pr=body_used_as_pr,
-            intake_cfg=intake_cfg, norm_sha=norm_sha, shingles=shingles, anchors=anchors,
-            docs=docs, photos=photos, record_email=_record_email,
-        )
 
 
 def ingest_uploaded_pr(

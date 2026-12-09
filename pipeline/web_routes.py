@@ -28,8 +28,10 @@ from .export_docx import (
     build_story_zip_bytes,
 )
 from .extractor import find_libreoffice
-from .intake import ingest_uploaded_pr, test_imap_connection
+from .intake import MAX_ZIP_BYTES, UploadTooLargeError, ingest_uploaded_pr, test_imap_connection
+from .intake_upload import UPLOAD_CHUNK_BYTES
 from .scheduler import reedit_single_story, run_cycle, run_pending_batches_if_triggered
+from .store_schema import StoryConflictError
 from .utils import atomic_write_text, find_blob_path, get_paths, safe_slug
 from .web_runtime import (
     DeskRuntime,
@@ -55,6 +57,7 @@ class StoryPatchPayload(BaseModel):
     checked_flags: list[int] | None = None
     raw_text: str | None = None
     status: str | None = None
+    expected_revision: int | None = None
 
 
 class ReeditPayload(BaseModel):
@@ -65,6 +68,7 @@ class SettingsUpdatePayload(BaseModel):
     config: dict[str, Any] | None = None
     secrets: dict[str, str] | None = None
     style_guide: str | None = None
+    reset_style_guide: bool = False
 
 
 class TestImapPayload(BaseModel):
@@ -181,7 +185,10 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
                 checked_flags=payload.checked_flags,
                 raw_text=payload.raw_text,
                 status=payload.status,
+                expected_revision=payload.expected_revision,
             )
+        except StoryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if updated is None:
@@ -197,26 +204,23 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
 
     @router.post("/api/stories/{story_id}/reedit")
     def api_reedit_story(story_id: str, payload: ReeditPayload) -> dict[str, Any]:
-        def _do_reedit() -> dict[str, Any]:
-            cfg, cfg_err = rt.safe_get_config()
-            if cfg_err:
-                raise HTTPException(status_code=400, detail=f"Fix config.json in Settings first: {cfg_err}")
-            secrets = load_secrets()
-            res = reedit_single_story(
-                story_id,
-                config=cfg,
-                secrets=secrets,
-                store=rt.store,
-                extra_instruction=payload.instruction,
-                transport=rt.llm_transport,
-            )
-            if not res.get("ok"):
-                raise HTTPException(status_code=400, detail=res.get("error", "Re-edit failed."))
-            story = res["story"]
-            story["clean_cms_text"] = build_clean_cms_text(story)
-            return story
-
-        return rt.run_worker("editing", _do_reedit)
+        cfg, cfg_err = rt.safe_get_config()
+        if cfg_err:
+            raise HTTPException(status_code=400, detail=f"Fix config.json in Settings first: {cfg_err}")
+        secrets = load_secrets()
+        res = reedit_single_story(
+            story_id,
+            config=cfg,
+            secrets=secrets,
+            store=rt.store,
+            extra_instruction=payload.instruction,
+            transport=rt.llm_transport,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("error", "Re-edit failed."))
+        story = res["story"]
+        story["clean_cms_text"] = build_clean_cms_text(story)
+        return story
 
     @router.post("/api/stories/upload")
     async def api_upload_pr(
@@ -226,11 +230,29 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
         sender: str = Form(default="manual-upload@desk.local"),
         single_story: bool = Form(default=False),
     ) -> dict[str, Any]:
+        max_mb = MAX_ZIP_BYTES // (1024 * 1024)
+        if len(raw_text.encode("utf-8")) > MAX_ZIP_BYTES:
+            raise HTTPException(status_code=413, detail=f"Upload exceeds {max_mb} MB limit.")
+
         file_tuples: list[tuple[str, bytes]] = []
+        total_uploaded = 0
         for uf in files:
-            data = await uf.read()
+            chunks: list[bytes] = []
+            try:
+                while True:
+                    chunk = await uf.read(UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_uploaded += len(chunk)
+                    if total_uploaded > MAX_ZIP_BYTES:
+                        raise HTTPException(status_code=413, detail=f"Upload exceeds {max_mb} MB limit.")
+                    chunks.append(chunk)
+            finally:
+                await uf.close()
+            data = b"".join(chunks)
             if data:
                 file_tuples.append((uf.filename or "upload.bin", data))
+
         if not file_tuples and not raw_text.strip():
             raise HTTPException(status_code=400, detail="Provide at least one file or pasted press release text.")
 
@@ -251,7 +273,10 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
             story = rt.store.get_story_detail(res["story_id"]) if res.get("story_id") else None
             return {**res, "story": story}
 
-        return await run_in_threadpool(_do_ingest)
+        try:
+            return await run_in_threadpool(_do_ingest)
+        except UploadTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
 
     @router.get("/api/stories/{story_id}/export/docx")
     def api_export_docx(story_id: str) -> Response:
@@ -300,7 +325,7 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
 
     @router.post("/api/actions/fetch")
     def api_action_fetch() -> dict[str, Any]:
-        def _do_fetch() -> dict[str, Any]:
+        def _do_fetch(cooldown_fn: Any) -> dict[str, Any]:
             cfg, cfg_err = rt.safe_get_config()
             if cfg_err:
                 raise HTTPException(status_code=400, detail=f"Fix config.json in Settings first: {cfg_err}")
@@ -312,13 +337,15 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
                 skip_fetch=False,
                 force_flush=False,
                 transport=rt.llm_transport,
+                stop_event=rt.stop_event,
+                cooldown_fn=cooldown_fn,
             )
 
         return rt.run_worker("fetching", _do_fetch)
 
     @router.post("/api/actions/flush")
     def api_action_flush() -> dict[str, Any]:
-        def _do_flush() -> dict[str, Any]:
+        def _do_flush(cooldown_fn: Any) -> dict[str, Any]:
             cfg, cfg_err = rt.safe_get_config()
             if cfg_err:
                 raise HTTPException(status_code=400, detail=f"Fix config.json in Settings first: {cfg_err}")
@@ -329,6 +356,8 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
                 store=rt.store,
                 force_flush=True,
                 transport=rt.llm_transport,
+                stop_event=rt.stop_event,
+                cooldown_fn=cooldown_fn,
             )
 
         return rt.run_worker("editing", _do_flush)
@@ -391,12 +420,23 @@ def build_settings_router(rt: DeskRuntime) -> APIRouter:
                     if paths.state_style_guide_file.is_file()
                     else "style_guide.md (default)"
                 ),
+                "style_guide_overridden": paths.state_style_guide_file.is_file(),
                 "lan_mode": rt.lan_mode,
             },
         }
 
     @router.put("/api/settings")
     def api_put_settings(payload: SettingsUpdatePayload) -> dict[str, Any]:
+        if (
+            not payload.reset_style_guide
+            and payload.style_guide is not None
+            and not payload.style_guide.strip()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Style guide cannot be empty. Use Reset to Default to restore house rules.",
+            )
+
         current_sec = load_secrets()
         clean_secret_updates: dict[str, str] = {}
         pin_changed = False
@@ -419,8 +459,10 @@ def build_settings_router(rt: DeskRuntime) -> APIRouter:
             if pin_changed and rt.lan_mode:
                 rt.revoke_all_sessions()
 
-        if payload.style_guide is not None:
-            target_sg = get_paths().state_style_guide_file
+        target_sg = get_paths().state_style_guide_file
+        if payload.reset_style_guide:
+            target_sg.unlink(missing_ok=True)
+        elif payload.style_guide is not None:
             atomic_write_text(target_sg, payload.style_guide.rstrip() + "\n")
 
         rt.store.log_activity("SETTINGS_SAVED", "Updated desk settings via Web UI")

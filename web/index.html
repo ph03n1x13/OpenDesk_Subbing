@@ -47,6 +47,33 @@
           root.style.setProperty("--copy-measure", measureMap[cfg.measure]);
           root.style.setProperty("--split-max-w", splitMaxMap[cfg.measure]);
         }
+        var plexSans = '"IBM Plex Sans", "Noto Sans Bengali", "Nirmala UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        var plexMono = '"IBM Plex Mono", "Noto Sans Bengali", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+        var newsSerif = '"Newsreader", "Noto Serif Bengali", Georgia, "Times New Roman", serif';
+        var sourceSans = '"Source Sans 3", "Noto Sans Bengali", "Nirmala UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        var sysSans = '-apple-system, BlinkMacSystemFont, "Segoe UI", "Nirmala UI", "Noto Sans Bengali", sans-serif';
+        var fontMap = {
+          plex: [plexSans, plexSans, plexSans, null],
+          editorial: [plexSans, newsSerif, newsSerif, "https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,400&family=Noto+Serif+Bengali:wght@400;500;600&display=swap"],
+          humanist: [sourceSans, sourceSans, sourceSans, "https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&display=swap"],
+          wire: [plexSans, plexMono, plexSans, null],
+          system: [sysSans, sysSans, sysSans, null]
+        };
+        if (cfg && fontMap[cfg.font]) {
+          var fp = fontMap[cfg.font];
+          root.dataset.font = cfg.font;
+          root.style.setProperty("--font-ui", fp[0]);
+          root.style.setProperty("--font-copy", fp[1]);
+          root.style.setProperty("--font-headline", fp[2]);
+          root.style.setProperty("--font-mono", plexMono);
+          if (fp[3]) {
+            var fl = document.createElement("link");
+            fl.rel = "stylesheet";
+            fl.href = fp[3];
+            fl.setAttribute("data-font-preset", cfg.font);
+            document.head.appendChild(fl);
+          }
+        }
       } catch (_) {}
     })();
   </script>

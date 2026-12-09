@@ -26,7 +26,7 @@ Press mailboxes in busy newsrooms are noisy: agencies send the same release thre
 - **Shared-inbox safe:** Fetches mail with read-only IMAP `BODY.PEEK[]` by default so shared press inboxes stay unread for other beats and shifts.
 - **Guardrails over guesswork:** Never invents quotes, dates, designations, or context, and never silently reconciles conflicting numbers. Missing 5W1H details, uncertain Bengali proper-noun spellings, missing right of reply, and buried hard-news angles are surfaced as checkable `To Check` items.
 - **Zero-token local triage:** Document conversion, boilerplate stripping, English-first attachment selection, Bijoy/scanned-PDF quarantine, and four-gate deduplication all run locally before a single API token is spent.
-- **Local-first, zero build chain:** One Python entry point (`run_pipeline.py`), one SQLite database (`state/desk.db`), content-addressed attachment storage (`blobs/`), and plain browser ES modules (`web/`) with no Node toolchain or external services.
+- **Local-first, zero build chain:** One Python entry point (`run_pipeline.py`), one SQLite database (`state/desk.db`), content-addressed attachment storage (`blobs/`), and plain browser ES modules (`web/`) with no Node toolchain, cloud database, or external queue (webfont presets load from Google Fonts when online and fall back cleanly to local system fonts offline).
 
 ---
 
@@ -88,7 +88,7 @@ Before entering the AI queue, every story passes four local, zero-token checks:
 | :--- | :--- | :--- |
 | **Gates 1–3** | IMAP UID, RFC `Message-ID`, and exact `SHA-256` hash | Drops exact re-deliveries immediately (`0` tokens). |
 | **Gate 4A** | **4-word shingle containment ≥ 85%** over a 30-day window | Catches the same PR re-sent in another format (e.g. `.pdf` after `.docx`). Skips re-editing (`0` tokens) while **rescuing any new high-res photos** onto the existing story. |
-| **Gate 4B** | **Event-anchor overlap ≥ 55%** over a 3-day window (English & Bengali entities, calendar dates, and normalised `০–৯` / `0–9` figures) | Detects follow-up or agency-re-angled releases covering the same event. Edits the story normally, tags it `RELATED`, and links both stories for side-by-side review. |
+| **Gate 4B** | **Event-anchor overlap ≥ 55%** over a 3-day window (English & Bengali entities, calendar dates, and normalised `০–৯` / `0–9` figures) | Detects follow-up or agency-re-angled releases covering the same event. Parks the new release unedited as `RELATED` (`0` tokens), links it to the primary story for side-by-side comparison, and lets editors promote it to the edit queue if distinct. |
 
 ### 4. Batched Sub-Editing & Model Failover
 
@@ -111,7 +111,7 @@ Edited stories land in the desk as `READY` (also appearing under **Check** whene
 
 ### Story Queues & Workspace Tabs
 
-The left rail organises stories into four views — **Inbox** (active `QUEUED`, `READY`, and `NEEDS_CHECK` items), **Ready**, **Check** (quarantined files and stories with open editorial flags), and **Done** (`PUBLISHED`) — alongside full-text search and date filters (**All**, **Today**, **7 days**).
+The left rail organises stories into four views — **Inbox** (active `QUEUED`, `READY`, and `NEEDS_CHECK` items), **Ready**, **Check** (quarantined files, parked `RELATED` releases, and `READY` stories with open editorial flags), and **Done** (`PUBLISHED`) — alongside full-text search and date filters (**All**, **Today**, **7 days**).
 
 Opening a story provides three workspace tabs:
 
@@ -168,7 +168,7 @@ In `--lan` mode, OpenDesk:
 
 ## Configuration
 
-All three configuration layers can be managed from **Settings** inside the Web Desk without editing files manually.
+Core mailbox, filter, batching, API key, and style-guide settings can be managed from **Settings** inside the Web Desk, while advanced thresholds can be tuned in `config.json`.
 
 ### 1. Secrets (`.env`)
 
@@ -228,7 +228,7 @@ python3 run_pipeline.py [MODE] [OPTIONS]
 | `python3 run_pipeline.py --status` | Print queue counts, today's duplicates skipped, and estimated input/output token usage. |
 | `python3 run_pipeline.py --doctor` | Check Python dependencies, LibreOffice availability, `.env` permissions, API keys, and `config.json` health. |
 
-> **Safe concurrent execution:** Headless commands (`--once`, `--flush-now`) coordinate with a running Web Desk server through a cross-process lockfile (`state/pipeline.lock`), so overlapping runs skip cleanly without double-fetching or double-billing.
+> **Safe concurrent execution:** Headless commands (`--once`, `--flush-now`) coordinate with a running Web Desk server through cross-process lockfiles (`state/desk.lock` and `state/ingest.lock`), so overlapping runs skip cleanly without double-fetching or double-billing.
 
 ---
 

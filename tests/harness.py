@@ -134,6 +134,7 @@ class FakeIMAPMailbox:
         self._next_uid = 1
         self.logged_in = False
         self.selected_readonly: bool | None = None
+        self.last_body_fetch_spec: str = ""
         self.capabilities = (b"IMAP4REV1", b"UIDPLUS")
 
     def add_message(self, raw_bytes: bytes) -> str:
@@ -176,6 +177,7 @@ class FakeIMAPMailbox:
                     hdr_only = raw.split(b"\r\n\r\n", 1)[0].split(b"\n\n", 1)[0] + b"\r\n\r\n"
                     out.append((f"1 (UID {u} BODY[HEADER.FIELDS] {{{len(hdr_only)}}}".encode(), hdr_only))
                 else:
+                    self.last_body_fetch_spec = spec
                     out.append((f"1 (UID {u} BODY[] {{{len(raw)}}}".encode(), raw))
             return "OK", out
         return "OK", []

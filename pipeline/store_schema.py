@@ -1,8 +1,8 @@
 """
-pipeline/store_schema.py — SQLite WAL Schema DDL & Row Helpers
-==============================================================
-Holds the `state/desk.db` schema definition, valid story statuses, and
-row-serialization helpers used by `DeskStore`.
+pipeline/store_schema.py — SQLite WAL Schema DDL, Migrations & Row Helpers
+==========================================================================
+Holds the `state/desk.db` schema definition, `PRAGMA user_version` migrations,
+and row helpers used by `DeskStore`.
 """
 
 from __future__ import annotations
@@ -11,7 +11,18 @@ import json
 import sqlite3
 from typing import Any
 
+SCHEMA_VERSION = 2
 VALID_STATUSES = {"QUEUED", "READY", "PUBLISHED", "NEEDS_CHECK", "RELATED", "ARCHIVED"}
+
+
+class StoryConflictError(Exception):
+    """Raised when an optimistic-concurrency `expected_revision` check fails."""
+
+    def __init__(self, story_id: str, current_story: dict[str, Any] | None) -> None:
+        super().__init__(f"Story '{story_id}' was modified in another session.")
+        self.story_id = story_id
+        self.current_story = current_story
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS kv_state (
@@ -68,6 +79,7 @@ CREATE TABLE IF NOT EXISTS stories (
     checked_flags_json   TEXT NOT NULL DEFAULT '[]',
     editor_edited        INTEGER NOT NULL DEFAULT 0,
     retry_count          INTEGER NOT NULL DEFAULT 0,
+    revision             INTEGER NOT NULL DEFAULT 1,
     llm_provider         TEXT NOT NULL DEFAULT '',
     llm_model            TEXT NOT NULL DEFAULT '',
     created_at           TEXT NOT NULL,
@@ -146,6 +158,25 @@ def _loads_list(raw: str | None) -> list[Any]:
         return []
 
 
+def count_story_flags(flags_raw: str | None, checked_raw: str | None) -> tuple[int, int]:
+    """Return `(real_flag_count, unchecked_flag_count)` ignoring blank or `none:` entries."""
+    flags = _loads_list(flags_raw)
+    checked = set(_loads_list(checked_raw))
+    real_indices = [
+        idx
+        for idx, f in enumerate(flags)
+        if str(f).strip() and not str(f).strip().lower().startswith("none:")
+    ]
+    unchecked = sum(1 for idx in real_indices if idx not in checked)
+    return len(real_indices), unchecked
+
+
+def sql_has_unchecked_flags(flags_raw: str | None, checked_raw: str | None) -> int:
+    """Deterministic SQLite scalar returning `1` when a story has >=1 unchecked real flag."""
+    _, unchecked = count_story_flags(flags_raw, checked_raw)
+    return 1 if unchecked > 0 else 0
+
+
 def _row_to_story_dict(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["body_paragraphs"] = _loads_list(d.pop("body_paragraphs_json", "[]"))
@@ -153,10 +184,20 @@ def _row_to_story_dict(row: sqlite3.Row) -> dict[str, Any]:
     d["flags"] = _loads_list(d.pop("flags_json", "[]"))
     d["checked_flags"] = _loads_list(d.pop("checked_flags_json", "[]"))
     d["editor_edited"] = bool(d.get("editor_edited", 0))
+    d["revision"] = int(d.get("revision", 1))
     return d
 
 
 def init_database(conn: sqlite3.Connection) -> None:
-    """Enable SQLite WAL mode and create all required tables and indexes."""
+    """Enable SQLite WAL mode, apply schema DDL, and run incremental `user_version` migrations."""
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.executescript(SCHEMA_SQL)
+
+    current_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+    if current_ver < SCHEMA_VERSION:
+        story_cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(stories);").fetchall()
+        }
+        if "revision" not in story_cols:
+            conn.execute("ALTER TABLE stories ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;")
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
