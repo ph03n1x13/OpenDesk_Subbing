@@ -17,9 +17,9 @@ import re
 from typing import Any, Callable
 import zipfile
 
-from .intake_imap import _guess_mime, is_valid_press_photo
+from .intake_imap import is_valid_press_photo
 from .store import DeskStore
-from .utils import safe_filename
+from .utils import guess_mime, safe_filename
 
 MAX_ZIP_FILES = 200
 MAX_ZIP_BYTES = 100 * 1024 * 1024
@@ -120,12 +120,6 @@ def _expand_uploaded_entries(
     return expanded, saw_zip
 
 
-def _expand_uploaded_files(files: list[tuple[str, bytes]]) -> tuple[list[tuple[str, bytes]], bool]:
-    """Backward-compatible `(basename, payload)` wrapper around `_expand_uploaded_entries`."""
-    entries, saw_zip = _expand_uploaded_entries(files)
-    return [(basename, data) for _, basename, data in entries], saw_zip
-
-
 def _classify_uploaded_entries(
     expanded_entries: list[tuple[str, str, bytes]],
     intake_cfg: dict[str, Any],
@@ -151,7 +145,7 @@ def _classify_uploaded_entries(
             item = {
                 "filename": clean_name,
                 "bytes": payload,
-                "mime_type": _guess_mime(clean_name),
+                "mime_type": guess_mime(clean_name),
                 "stem": stem,
                 "rel_parent": rel_parent,
                 "group_key": group_key,
@@ -174,7 +168,7 @@ def _classify_uploaded_entries(
                     {
                         "filename": clean_name,
                         "bytes": payload,
-                        "mime_type": _guess_mime(clean_name, "image/jpeg"),
+                        "mime_type": guess_mime(clean_name, "image/jpeg"),
                         "width_px": w,
                         "height_px": h,
                         "stem": stem,

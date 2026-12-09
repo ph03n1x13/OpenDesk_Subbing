@@ -8,7 +8,6 @@ and row helpers used by `DeskStore`.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import sqlite3
 from typing import Any
 
@@ -149,7 +148,7 @@ CREATE INDEX IF NOT EXISTS idx_del_fp_day      ON deleted_fingerprints(day_date)
 """
 
 
-def _loads_list(raw: str | None) -> list[Any]:
+def loads_json_list(raw: str | None) -> list[Any]:
     if not raw:
         return []
     try:
@@ -161,8 +160,8 @@ def _loads_list(raw: str | None) -> list[Any]:
 
 def count_story_flags(flags_raw: str | None, checked_raw: str | None) -> tuple[int, int]:
     """Return `(real_flag_count, unchecked_flag_count)` ignoring blank or `none:` entries."""
-    flags = _loads_list(flags_raw)
-    checked = set(_loads_list(checked_raw))
+    flags = loads_json_list(flags_raw)
+    checked = set(loads_json_list(checked_raw))
     real_indices = [
         idx
         for idx, f in enumerate(flags)
@@ -178,12 +177,17 @@ def sql_has_unchecked_flags(flags_raw: str | None, checked_raw: str | None) -> i
     return 1 if unchecked > 0 else 0
 
 
-def _row_to_story_dict(row: sqlite3.Row) -> dict[str, Any]:
+def row_to_story_dict(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
-    d["body_paragraphs"] = _loads_list(d.pop("body_paragraphs_json", "[]"))
-    d["statistics"] = _loads_list(d.pop("statistics_json", "[]"))
-    d["flags"] = _loads_list(d.pop("flags_json", "[]"))
-    d["checked_flags"] = _loads_list(d.pop("checked_flags_json", "[]"))
+    raw_flags = d.pop("flags_json", "[]")
+    raw_checked = d.pop("checked_flags_json", "[]")
+    flag_cnt, unchecked = count_story_flags(raw_flags, raw_checked)
+    d["body_paragraphs"] = loads_json_list(d.pop("body_paragraphs_json", "[]"))
+    d["statistics"] = loads_json_list(d.pop("statistics_json", "[]"))
+    d["flags"] = loads_json_list(raw_flags)
+    d["checked_flags"] = loads_json_list(raw_checked)
+    d["flag_count"] = flag_cnt
+    d["unchecked_flag_count"] = unchecked
     d["editor_edited"] = bool(d.get("editor_edited", 0))
     d["revision"] = int(d.get("revision", 1))
     return d
@@ -202,63 +206,3 @@ def init_database(conn: sqlite3.Connection) -> None:
         if "revision" not in story_cols:
             conn.execute("ALTER TABLE stories ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
-
-
-def import_v1_archive_ledger(conn: sqlite3.Connection, legacy_path: Path, now_ts: str) -> int:
-    """One-time boot import of `seen_emails`, `daily_counters`, and fingerprints from `v1` `archive_ledger.db`."""
-    if not legacy_path.is_file() or legacy_path.stat().st_size == 0:
-        return 0
-    if int(conn.execute("SELECT COUNT(*) FROM seen_emails").fetchone()[0]) > 0:
-        return 0
-    if conn.execute("SELECT 1 FROM kv_state WHERE key = 'v1_ledger_imported'").fetchone():
-        return 0
-
-    imported = 0
-    leg = sqlite3.connect(str(legacy_path), timeout=10.0)
-    leg.row_factory = sqlite3.Row
-    try:
-        tables = {str(r[0]) for r in leg.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        if "daily_counters" in tables:
-            for r in leg.execute("SELECT day_date, last_seq FROM daily_counters").fetchall():
-                conn.execute(
-                    "INSERT INTO daily_counters (day_date, last_seq) VALUES (?, ?) "
-                    "ON CONFLICT(day_date) DO UPDATE SET last_seq = MAX(daily_counters.last_seq, excluded.last_seq)",
-                    (r["day_date"], int(r["last_seq"])),
-                )
-        if "seen_emails" in tables:
-            cols = {str(r[1]) for r in leg.execute("PRAGMA table_info(seen_emails)").fetchall()}
-            tcol = "pr_ticket_id" if "pr_ticket_id" in cols else "story_id"
-            for r in leg.execute("SELECT * FROM seen_emails").fetchall():
-                cur = conn.execute(
-                    "INSERT OR IGNORE INTO seen_emails "
-                    "(imap_key, message_id, sender, forwarded_from, subject, received_at, disposition, story_id, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        r["imap_key"], r["message_id"], r["sender"], r["forwarded_from"],
-                        r["subject"], r["received_at"], r["disposition"],
-                        r[tcol] if tcol in r.keys() else None, r["created_at"] or now_ts,
-                    ),
-                )
-                imported += max(0, cur.rowcount)
-        if "pr_records" in tables:
-            for r in leg.execute("SELECT * FROM pr_records").fetchall():
-                if str(r["status"] or "") not in ("NEEDS_CHECK", "RELATED") and (
-                    r["file_sha256"] or r["norm_text_sha256"] or r["shingles_json"]
-                ):
-                    conn.execute(
-                        "INSERT INTO deleted_fingerprints "
-                        "(story_id, day_date, file_sha256, norm_text_sha256, shingles_json, deleted_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        (
-                            r["ticket_id"], r["day_date"], r["file_sha256"],
-                            r["norm_text_sha256"], r["shingles_json"],
-                            r["packaged_at"] or r["queued_at"] or now_ts,
-                        ),
-                    )
-        conn.execute(
-            "INSERT OR REPLACE INTO kv_state (key, value_json, updated_at) VALUES ('v1_ledger_imported', ?, ?)",
-            (json.dumps({"imported_emails": imported}), now_ts),
-        )
-    finally:
-        leg.close()
-    return imported

@@ -35,7 +35,7 @@ LOCAL_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
-def _content_disposition(disp_type: str, filename: str) -> str:
+def content_disposition(disp_type: str, filename: str) -> str:
     """Build an RFC 5987 Latin-1-safe Content-Disposition header for Unicode filenames."""
     clean_orig = (filename or "attachment").replace("\r", "").replace("\n", "")
     ascii_fallback = (
@@ -51,7 +51,7 @@ def _content_disposition(disp_type: str, filename: str) -> str:
     return f'{disp_type}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_encoded}'
 
 
-def _parse_host_header(host_header: str) -> tuple[str, int | None]:
+def parse_host_header(host_header: str) -> tuple[str, int | None]:
     """Extract normalized `(hostname, port)` from an HTTP Host header."""
     raw = (host_header or "").strip()
     if not raw:
@@ -63,7 +63,7 @@ def _parse_host_header(host_header: str) -> tuple[str, int | None]:
         return "", None
 
 
-def _origin_matches_host(origin_header: str, host_header: str, request_scheme: str) -> bool:
+def origin_matches_host(origin_header: str, host_header: str, request_scheme: str) -> bool:
     """Verify an HTTP Origin header matches the request's Host header."""
     raw_origin = (origin_header or "").strip()
     if not raw_origin or raw_origin.lower() == "null":
@@ -74,7 +74,7 @@ def _origin_matches_host(origin_header: str, host_header: str, request_scheme: s
         return False
     if parsed_origin.scheme not in ("http", "https") or not parsed_origin.hostname:
         return False
-    req_host, req_port = _parse_host_header(host_header)
+    req_host, req_port = parse_host_header(host_header)
     if not req_host:
         return False
     default_origin_port = 443 if parsed_origin.scheme == "https" else 80
@@ -113,8 +113,6 @@ class DeskRuntime:
         self.cfg_mgr = ConfigManager()
         self.store = DeskStore()
         self.worker_lock = threading.Lock()
-        self._active_stories_lock = threading.Lock()
-        self._active_story_ids: set[str] = set()
         self.sessions_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.poller_thread: threading.Thread | None = None
@@ -198,29 +196,32 @@ class DeskRuntime:
 
     def check_pin_login(self, pin: str, client_ip: str) -> str:
         now = time.monotonic()
-        attempts = [t for t in self._failed_logins[client_ip] if now - t < LOGIN_WINDOW_SECONDS]
-        self._failed_logins[client_ip] = attempts
-        if len(attempts) >= MAX_LOGIN_ATTEMPTS:
-            raise HTTPException(status_code=429, detail="Too many failed PIN attempts. Wait 5 minutes.")
+        with self.sessions_lock:
+            stale_ips = [
+                ip
+                for ip, ts_list in self._failed_logins.items()
+                if not any(now - t < LOGIN_WINDOW_SECONDS for t in ts_list)
+            ]
+            for ip in stale_ips:
+                self._failed_logins.pop(ip, None)
+            attempts = [t for t in self._failed_logins[client_ip] if now - t < LOGIN_WINDOW_SECONDS]
+            self._failed_logins[client_ip] = attempts
+            if len(attempts) >= MAX_LOGIN_ATTEMPTS:
+                raise HTTPException(status_code=429, detail="Too many failed PIN attempts. Wait 5 minutes.")
 
-        expected = self.current_pin()
-        if not expected or not hmac.compare_digest(pin.strip(), expected):
-            self._failed_logins[client_ip].append(now)
-            raise HTTPException(status_code=401, detail="Incorrect Desk PIN.")
+            expected = self.current_pin()
+            if not expected or not hmac.compare_digest(pin.strip(), expected):
+                self._failed_logins[client_ip].append(now)
+                raise HTTPException(status_code=401, detail="Incorrect Desk PIN.")
 
-        self._failed_logins[client_ip].clear()
+            self._failed_logins.pop(client_ip, None)
         return self.issue_session()
 
     def claim_stories(self, story_ids: list[str]) -> list[str]:
-        """Atomically claim any `story_ids` not currently mid-flight in an LLM call."""
-        with self._active_stories_lock:
-            claimed = [sid for sid in story_ids if sid and sid not in self._active_story_ids]
-            self._active_story_ids.update(claimed)
-            return claimed
+        return self.store.claim_stories(story_ids)
 
     def release_stories(self, story_ids: list[str]) -> None:
-        with self._active_stories_lock:
-            self._active_story_ids.difference_update(story_ids)
+        self.store.release_stories(story_ids)
 
     def run_worker(self, label: str, fn: Any) -> dict[str, Any]:
         if not self.worker_lock.acquire(blocking=False):
@@ -271,8 +272,6 @@ class DeskRuntime:
                                         force_flush=False,
                                         transport=self.llm_transport,
                                         stop_event=self.stop_event,
-                                        claim_stories_fn=self.claim_stories,
-                                        release_stories_fn=self.release_stories,
                                     )
                                     self.worker_state["last_run_at"] = now_iso()
                         finally:

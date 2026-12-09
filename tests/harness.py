@@ -299,8 +299,13 @@ class DeskHarness:
         self.llm = FakeLLMTransport(responder=llm_responder)
         self._stack = ExitStack()
         self.root: Path = Path()
-        self.store: DeskStore | None = None
+        self._store: DeskStore | None = None
         self.config: dict[str, Any] = {}
+
+    @property
+    def store(self) -> DeskStore:
+        assert self._store is not None, "DeskHarness must be entered via 'with' first"
+        return self._store
 
     def __enter__(self) -> "DeskHarness":
         tmp = self._stack.enter_context(tempfile.TemporaryDirectory(prefix="opendesk_v2_test_"))
@@ -327,15 +332,15 @@ class DeskHarness:
         ]
         (self.root / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
 
-        self.store = DeskStore()
+        self._store = DeskStore()
         self._stack.enter_context(patch("pipeline.intake.imaplib.IMAP4_SSL", side_effect=self.mailbox.make_client))
+        self._stack.enter_context(patch("pipeline.utils.console"))
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self._stack.close()
 
     def run_cycle(self, *, skip_fetch: bool = False, force_flush: bool = False) -> dict[str, Any]:
-        assert self.store is not None
         return run_cycle(
             config=self.config,
             secrets=load_secrets(),

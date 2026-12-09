@@ -5,21 +5,21 @@ tests/test_bugfix_regressions.py — Regression Tests for Carbon v2 Audit (BUG-0
 
 from __future__ import annotations
 
+from contextlib import closing
 import io
 import json
 import sqlite3
 import threading
 import time
+from typing import Any, cast
 import unittest
 from unittest.mock import patch
 import zipfile
 
 from pipeline.config import load_secrets, save_config
-from pipeline.dedup import compute_shingles, normalize_for_shingles
 from pipeline.scheduler import run_pending_batches_if_triggered
-from pipeline.store import DeskStore
 from pipeline.store_schema import SCHEMA_VERSION
-from pipeline.utils import PROJECT_ROOT, get_paths, sha256_text
+from pipeline.utils import PROJECT_ROOT, get_paths
 from tests.harness import DeskHarness, make_docx_bytes, make_email_bytes, make_png_bytes
 
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -228,6 +228,7 @@ class BugfixRegressionTests(unittest.TestCase):
             self.assertEqual(fl["failed"], 0)
             for sid in ids:
                 detail = h.store.get_story_detail(sid)
+                assert detail is not None
                 self.assertEqual(detail["status"], "READY")
                 self.assertEqual(detail["retry_count"], 0)
 
@@ -241,7 +242,7 @@ class BugfixRegressionTests(unittest.TestCase):
             sid = client.post("/api/stories/upload", files=[("files", ("biman.docx", doc, DOCX_MIME))]).json()["story_id"]
 
             # Hold worker_lock to simulate background worker activity
-            rt = client.app.state.runtime
+            rt = cast(Any, client.app).state.runtime
             self.assertTrue(rt.worker_lock.acquire(blocking=False))
             try:
                 re_resp = client.post(f"/api/stories/{sid}/reedit", json={"instruction": "Lead with cargo frequency."})
@@ -381,7 +382,7 @@ class BugfixRegressionTests(unittest.TestCase):
             nc2 = client.get("/api/stories?view=needs_check").json()["items"]
             self.assertEqual(nc2, [])
 
-            with sqlite3.connect(str(get_paths().db_file)) as conn:
+            with closing(sqlite3.connect(str(get_paths().db_file))) as conn:
                 ver = conn.execute("PRAGMA user_version;").fetchone()[0]
             self.assertEqual(ver, SCHEMA_VERSION)
 
@@ -398,7 +399,7 @@ class BugfixRegressionTests(unittest.TestCase):
             sid_a = client.post("/api/stories/upload", files=[("files", ("berger.docx", doc_a, DOCX_MIME))]).json()["story_id"]
             sid_b = client.post("/api/stories/upload", files=[("files", ("lafarge.docx", doc_b, DOCX_MIME))]).json()["story_id"]
 
-            rt = client.app.state.runtime
+            rt = cast(Any, client.app).state.runtime
             claimed = rt.claim_stories([sid_a])
             self.assertEqual(claimed, [sid_a])
             try:
@@ -437,69 +438,6 @@ class BugfixRegressionTests(unittest.TestCase):
             self.assertIn("current", body)
             self.assertEqual(body["current"]["headline"], "Fresh server headline")
             self.assertEqual(body["current"]["revision"], rev + 1)
-
-    def test_v1_archive_ledger_auto_import_on_first_boot(self) -> None:
-        """Existing v1 state/archive_ledger.db seen_emails, counters, and fingerprints import automatically."""
-        sample_text = "DHAKA: Legacy v1 story covering Tk880 crore railway bridge inauguration over Teesta river."
-        norm_sha = sha256_text(" ".join(normalize_for_shingles(sample_text)))
-        shingles = json.dumps(compute_shingles(sample_text))
-
-        with DeskHarness() as h:
-            # Remove empty v2 desk.db created by harness and seed a v1 archive_ledger.db
-            db_path = get_paths().db_file
-            db_path.unlink(missing_ok=True)
-            v1_path = get_paths().state_dir / "archive_ledger.db"
-            with sqlite3.connect(str(v1_path)) as leg:
-                leg.executescript(
-                    """
-                    CREATE TABLE daily_counters (day_date TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
-                    CREATE TABLE seen_emails (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        imap_key TEXT NOT NULL UNIQUE,
-                        message_id TEXT,
-                        sender TEXT NOT NULL,
-                        forwarded_from TEXT,
-                        subject TEXT,
-                        received_at TEXT NOT NULL,
-                        disposition TEXT NOT NULL,
-                        pr_ticket_id TEXT,
-                        created_at TEXT NOT NULL
-                    );
-                    CREATE TABLE pr_records (
-                        ticket_id TEXT PRIMARY KEY,
-                        day_date TEXT NOT NULL,
-                        seq_num INTEGER NOT NULL,
-                        status TEXT NOT NULL,
-                        sender TEXT NOT NULL,
-                        subject TEXT NOT NULL,
-                        file_sha256 TEXT,
-                        norm_text_sha256 TEXT,
-                        shingles_json TEXT,
-                        queued_at TEXT NOT NULL,
-                        packaged_at TEXT
-                    );
-                    """
-                )
-                leg.execute("INSERT INTO daily_counters VALUES ('2026-12-09', 7)")
-                leg.execute(
-                    "INSERT INTO seen_emails (imap_key, message_id, sender, subject, received_at, disposition, pr_ticket_id, created_at) "
-                    "VALUES ('INBOX:1001:42', '<v1msg@newsroom.org>', 'editor@newsroom.org', 'Teesta Bridge', '2026-12-09T08:00:00', 'ACCEPTED', 'PR-20261209-007', '2026-12-09T08:00:00')"
-                )
-                leg.execute(
-                    "INSERT INTO pr_records VALUES ('PR-20261209-007', '2026-12-09', 7, 'PACKAGED', 'editor@newsroom.org', 'Teesta Bridge', 'deadbeef', ?, ?, '2026-12-09T08:00:00', '2026-12-09T08:05:00')",
-                    (norm_sha, shingles),
-                )
-
-            migrated_store = DeskStore(db_path)
-            self.assertTrue(migrated_store.is_email_seen("INBOX:1001:42", "<v1msg@newsroom.org>"))
-            _, seq, _ = migrated_store.allocate_ticket_id("2026-12-09")
-            self.assertEqual(seq, 8)
-            decision, _, _, _ = migrated_store.evaluate_duplication(
-                file_sha256="newfilehash",
-                extracted_text=sample_text,
-                dedup_cfg=h.config["deduplication"],
-            )
-            self.assertEqual(decision.kind, "EXACT_OR_FORMAT_DUP")
 
 
 if __name__ == "__main__":

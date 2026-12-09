@@ -14,7 +14,6 @@ from email.message import Message
 import email.policy
 import email.utils
 import imaplib
-import mimetypes
 from pathlib import Path
 import re
 import ssl
@@ -28,7 +27,7 @@ except ImportError:  # pragma: no cover
 from .config import Secrets
 from .extractor import clean_whitespace, html_to_plain_text, trim_boilerplate
 from .store import DeskStore
-from .utils import log_event, now_iso, safe_filename
+from .utils import guess_mime, log_event, now_iso, safe_filename
 
 FORWARDED_FROM_RE = re.compile(
     r"(?:Forwarded message|Original Message)[\s\S]{0,250}?From\s*:\s*([^\n]+)",
@@ -216,13 +215,14 @@ def extract_email_body(msg: Message) -> tuple[str, str]:
             continue
 
         payload = part.get_payload(decode=True)
-        if not payload:
+        if not isinstance(payload, (bytes, bytearray)) or not payload:
             continue
+        raw_bytes = bytes(payload)
         charset = part.get_content_charset() or "utf-8"
         try:
-            decoded = payload.decode(charset, errors="replace")
+            decoded = raw_bytes.decode(charset, errors="replace")
         except LookupError:
-            decoded = payload.decode("utf-8", errors="replace")
+            decoded = raw_bytes.decode("utf-8", errors="replace")
 
         if ctype == "text/plain":
             plain_parts.append(decoded)
@@ -246,11 +246,6 @@ def strip_signature_for_note(body_text: str) -> str:
         r"\n--\s*\n|\nSent from my (?:iPhone|iPad|Samsung|Galaxy|Android)", trimmed
     )[0]
     return clean_whitespace(trimmed)
-
-
-def _guess_mime(filename: str, fallback: str = "application/octet-stream") -> str:
-    guessed, _ = mimetypes.guess_type(filename)
-    return guessed or fallback
 
 
 def _build_ssl_context(secrets: Secrets) -> ssl.SSLContext:
@@ -316,11 +311,12 @@ def _extract_mime_attachments(
         clean_fname = safe_filename(raw_fname)
         ext = Path(clean_fname).suffix.lower()
         payload = part.get_payload(decode=True)
-        if not payload:
+        if not isinstance(payload, (bytes, bytearray)) or not payload:
             continue
+        payload_bytes = bytes(payload)
 
         if ext in doc_exts:
-            item = {"filename": clean_fname, "bytes": payload, "mime_type": ctype or _guess_mime(clean_fname)}
+            item = {"filename": clean_fname, "bytes": payload_bytes, "mime_type": ctype or guess_mime(clean_fname)}
             if any(kw in clean_fname.lower() for kw in ("bijoy", "sutonny")):
                 bijoy_docs.append(item)
             else:
@@ -332,7 +328,7 @@ def _extract_mime_attachments(
                 filename=clean_fname,
                 content_disposition=disp,
                 content_id=cid,
-                payload=payload,
+                payload=payload_bytes,
                 html_body=raw_html,
                 intake_cfg=intake_cfg,
             )
@@ -340,8 +336,8 @@ def _extract_mime_attachments(
                 photo_items.append(
                     {
                         "filename": clean_fname,
-                        "bytes": payload,
-                        "mime_type": ctype or _guess_mime(clean_fname, "image/jpeg"),
+                        "bytes": payload_bytes,
+                        "mime_type": ctype or guess_mime(clean_fname, "image/jpeg"),
                         "width_px": w,
                         "height_px": h,
                     }

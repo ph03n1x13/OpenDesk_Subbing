@@ -11,7 +11,7 @@ from collections import deque
 import datetime
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
 import uuid
 
 import httpx
@@ -139,7 +139,7 @@ def build_batch_slices(
 ) -> list[list[dict[str, Any]]]:
     max_files = int(batch_cfg.get("max_prs_per_llm_call", 8))
     max_words = int(batch_cfg.get("max_words_per_llm_call", 5500))
-    solo_thresh = int(batch_cfg.get("solo_pr_word_threshold", 3000))
+    solo_thresh = min(int(batch_cfg.get("solo_pr_word_threshold", 3000)), max_words)
 
     slices: list[list[dict[str, Any]]] = []
     current_slice: list[dict[str, Any]] = []
@@ -212,7 +212,7 @@ def _apply_batch_results(
     for st in slice_stories:
         story_id = st["id"]
         edited = result.stories_by_ticket.get(story_id)
-        if not _is_valid_edited_item(edited):
+        if edited is None or not _is_valid_edited_item(edited):
             if defer_unreached:
                 deferred.append(st)
                 continue
@@ -229,7 +229,6 @@ def _apply_batch_results(
                 store.log_activity("NEEDS_CHECK", f"{story_id}: {reason}", story_id=story_id)
             continue
 
-        assert edited is not None
         clean_paras = [p.strip() for p in edited.body_paragraphs if p.strip()]
         clean_stats = [s.strip() for s in edited.statistics if s.strip()]
         clean_flags = [f.strip() for f in edited.to_check if f.strip()]
@@ -280,8 +279,6 @@ def run_pending_batches_if_triggered(
     force_flush: bool = False,
     transport: httpx.BaseTransport | None = None,
     stop_event: threading.Event | None = None,
-    claim_stories_fn: Callable[[list[str]], list[str]] | None = None,
-    release_stories_fn: Callable[[list[str]], None] | None = None,
 ) -> dict[str, Any]:
     if not force_flush:
         rem_sec = _remaining_abort_backoff_seconds(store)
@@ -338,13 +335,11 @@ def run_pending_batches_if_triggered(
             if not pr_slice:
                 continue
 
-        claimed_ids: list[str] = []
-        if claim_stories_fn is not None:
-            claimed_ids = claim_stories_fn([st["id"] for st in pr_slice])
-            claimed_set = set(claimed_ids)
-            pr_slice = [st for st in pr_slice if st["id"] in claimed_set]
-            if not pr_slice:
-                continue
+        claimed_ids = store.claim_stories([st["id"] for st in pr_slice])
+        claimed_set = set(claimed_ids)
+        pr_slice = [st for st in pr_slice if st["id"] in claimed_set]
+        if not pr_slice:
+            continue
 
         call_idx += 1
         try:
@@ -425,8 +420,8 @@ def run_pending_batches_if_triggered(
                 )
                 pending_slices.appendleft(deferred)
         finally:
-            if release_stories_fn is not None and claimed_ids:
-                release_stories_fn(claimed_ids)
+            if claimed_ids:
+                store.release_stories(claimed_ids)
 
     return {
         "triggered": True,
@@ -455,6 +450,7 @@ def reedit_single_story(
     if not secrets.has_any_llm_key():
         return {"ok": False, "error": "No LLM API key configured (add Gemini or OpenRouter key in Settings)."}
 
+    initial_revision = int(story.get("revision", 1))
     llm_cfg = config["llm_providers"]
     batch_id = f"reedit_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     result = run_structured_batch(
@@ -505,9 +501,16 @@ def reedit_single_story(
         flags=clean_flags,
         provider=result.provider,
         model=result.model,
+        expected_revision=initial_revision,
         force_overwrite=True,
     )
     if not saved:
+        if store.get_story_detail(story_id) is not None:
+            return {
+                "ok": False,
+                "conflict": True,
+                "error": "Story was modified in another tab while AI re-edit ran; your manual edits were preserved.",
+            }
         return {"ok": False, "error": f"Story '{story_id}' no longer exists."}
 
     store.log_activity(
@@ -528,8 +531,6 @@ def run_cycle(
     force_flush: bool = False,
     transport: httpx.BaseTransport | None = None,
     stop_event: threading.Event | None = None,
-    claim_stories_fn: Callable[[list[str]], list[str]] | None = None,
-    release_stories_fn: Callable[[list[str]], None] | None = None,
 ) -> dict[str, Any]:
     """Run one complete intake + conditional batch cycle."""
     fetched = 0
@@ -542,7 +543,5 @@ def run_cycle(
         force_flush=force_flush,
         transport=transport,
         stop_event=stop_event,
-        claim_stories_fn=claim_stories_fn,
-        release_stories_fn=release_stories_fn,
     )
     return {"fetched": fetched, **batch_res}

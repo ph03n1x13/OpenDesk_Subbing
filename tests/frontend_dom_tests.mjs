@@ -432,9 +432,13 @@ test("4. Appearance engine scales UI tokens, injects preset font link once, and 
   assert.equal(toggledBack.scheme, "broadsheet");
 });
 
-test("5. buildCmsTextFromFields formats clean CMS copy without blank lines", () => {
-  const out = buildCmsTextFromFields("  Headline  ", "  Subhead  ", "Para 1\n\n\nPara 2  ");
-  assert.equal(out, "Headline\nSubhead\n\nPara 1\n\nPara 2");
+test("5. buildCmsTextFromFields formats clean CMS copy and strips stray markdown", () => {
+  const out = buildCmsTextFromFields(
+    "  ## **Headline**  ",
+    "  *Subhead*  ",
+    "Para 1 with **bold** and `code`\n\n\nPara 2  "
+  );
+  assert.equal(out, "Headline\nSubhead\n\nPara 1 with bold and code\n\nPara 2");
 });
 
 test("6. Interactive Ctrl+S after 409 Conflict rebases onto current revision when confirmed", async () => {

@@ -16,6 +16,7 @@ import datetime
 import hashlib
 import logging
 from logging.handlers import RotatingFileHandler
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -314,6 +315,22 @@ def safe_slug(text: str, max_len: int = 60, fallback: str = "Press_Release") -> 
             cut = cut.rsplit("_", 1)[0]
         slug = cut.strip("_") or slug[:max_len]
     return slug
+
+
+def guess_mime(filename: str, fallback: str = "application/octet-stream") -> str:
+    """Guess MIME type from a filename with a safe default fallback."""
+    guessed, _ = mimetypes.guess_type(filename)
+    return guessed or fallback
+
+
+def detect_language(text: str) -> str:
+    """Classify extracted text as English ('en') or UTF-8 Bengali ('bn')."""
+    latin_chars = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
+    bangla_chars = sum(1 for ch in text if "\u0980" <= ch <= "\u09FF")
+    total_alpha = latin_chars + bangla_chars
+    if total_alpha == 0:
+        return "en"
+    return "en" if (latin_chars / total_alpha) >= 0.55 else "bn"
 
 
 def now_iso() -> str:

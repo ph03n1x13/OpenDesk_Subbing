@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from email.message import EmailMessage
 import json
 import unittest
 from unittest.mock import patch
@@ -17,7 +16,6 @@ from pipeline.scheduler import (
     MAX_ITEM_RETRIES,
     build_batch_slices,
     reedit_single_story,
-    run_pending_batches_if_triggered,
 )
 from pipeline.utils import ProcessLock, find_blob_path
 from tests.harness import (
@@ -121,7 +119,9 @@ class ResilienceAndIntakeTests(unittest.TestCase):
                 model="gemini-4-hydrogen",
             )
             self.assertFalse(saved)
-            self.assertEqual(h.store.get_story_detail(sid)["status"], "ARCHIVED")
+            after_archive = h.store.get_story_detail(sid)
+            assert after_archive is not None
+            self.assertEqual(after_archive["status"], "ARCHIVED")
 
     def test_failed_reedit_preserves_ready_story_and_retry_count(self) -> None:
         def bad_responder(provider, model, prs, _req):
@@ -141,6 +141,7 @@ class ResilienceAndIntakeTests(unittest.TestCase):
             ).json()["story_id"]
             client.post("/api/actions/flush")
             before = h.store.get_story_detail(sid)
+            assert before is not None
             self.assertEqual(before["status"], "READY")
 
             # Run 6 failing re-edits: story must stay READY with original copy and retry_count == 0
@@ -159,6 +160,7 @@ class ResilienceAndIntakeTests(unittest.TestCase):
                 self.assertFalse(res["ok"])
 
             after = h.store.get_story_detail(sid)
+            assert after is not None
             self.assertEqual(after["status"], "READY")
             self.assertEqual(after["headline"], before["headline"])
             self.assertEqual(after["retry_count"], 0)
@@ -258,7 +260,7 @@ class ResilienceAndIntakeTests(unittest.TestCase):
         self.assertEqual(extract_email_addr('"Doe, Jane" <JANE@Newsroom.ORG>'), "jane@newsroom.org")
         fwd_body = "---------- Forwarded message ---------\nFrom: Spam Promo <promo@spam.org>\nDate: Mon\n"
         m = FORWARDED_FROM_RE.search(fwd_body)
-        self.assertIsNotNone(m)
+        assert m is not None
         self.assertEqual(extract_email_addr(m.group(1)), "promo@spam.org")
 
         # 2. Inline CID signature image filtered while large attachment passes

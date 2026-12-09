@@ -9,7 +9,7 @@ pipeline/config.py — Pydantic v2 Config Validator, Secrets & Safe Writers
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import datetime
 import json
 import math
@@ -323,11 +323,11 @@ class Secrets:
     imap_host: str
     imap_port: int
     email_address: str
-    email_password: str
-    imap_ssl_verify: bool
-    gemini_api_key: str
-    openrouter_api_key: str
-    desk_pin: str = ""
+    email_password: str = field(repr=False)
+    imap_ssl_verify: bool = True
+    gemini_api_key: str = field(default="", repr=False)
+    openrouter_api_key: str = field(default="", repr=False)
+    desk_pin: str = field(default="", repr=False)
 
     def has_valid_imap(self) -> bool:
         if not self.imap_host or not self.email_address or not self.email_password:
@@ -377,7 +377,7 @@ def parse_env_file(env_path: Path | None = None) -> dict[str, str]:
             key, val = line.split("=", 1)
             values[key.strip()] = _parse_env_value(val)
 
-    for key in (*ALLOWED_ENV_KEYS, "EMAIL_APP_PASSWORD"):
+    for key in ALLOWED_ENV_KEYS:
         if os.environ.get(key):
             values[key] = os.environ[key]
 
@@ -387,7 +387,7 @@ def parse_env_file(env_path: Path | None = None) -> dict[str, str]:
 def load_secrets(env_path: Path | None = None) -> Secrets:
     """Load and normalize credentials from `.env`."""
     raw = parse_env_file(env_path)
-    password = raw.get("EMAIL_PASSWORD") or raw.get("EMAIL_APP_PASSWORD", "")
+    password = raw.get("EMAIL_PASSWORD", "")
     if "gmail" in raw.get("IMAP_HOST", "").lower():
         password = password.replace(" ", "")
 

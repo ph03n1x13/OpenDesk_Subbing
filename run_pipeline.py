@@ -29,6 +29,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 VENV_DIR = PROJECT_ROOT / ".venv"
 
 
+def _console(message: str, *, err: bool = False) -> None:
+    """Print strictly ASCII-safe text so Windows cp1252 consoles never crash."""
+    safe = message.encode("ascii", errors="replace").decode("ascii")
+    print(safe, file=sys.stderr if err else sys.stdout, flush=True)
+
+
 def _venv_python_path() -> Path:
     if os.name == "nt":
         return VENV_DIR / "Scripts" / "python.exe"
@@ -57,24 +63,23 @@ def ensure_venv_for_runtime() -> None:
     if venv_py.is_file() and Path(sys.executable).resolve() != venv_py.resolve():
         res = subprocess.run([str(venv_py), *sys.argv], check=False)
         sys.exit(res.returncode)
-    print(
+    _console(
         "ERROR: Missing required packages. Run `python3 run_pipeline.py --setup` first.",
-        file=sys.stderr,
-        flush=True,
+        err=True,
     )
     sys.exit(1)
 
 
 def run_first_time_setup() -> int:
     """Create `.venv`, install `requirements.txt`, and bootstrap `.env` + `config.json`."""
-    print("=== OpenDesk_Subbing v2 Setup ===")
+    _console("=== OpenDesk_Subbing v2 Setup ===")
     venv_py = _venv_python_path()
     if not venv_py.is_file():
-        print(f"Creating virtual environment in {VENV_DIR} ...")
+        _console(f"Creating virtual environment in {VENV_DIR} ...")
         subprocess.run([sys.executable, "-m", "venv", str(VENV_DIR)], check=True)
 
     req_file = PROJECT_ROOT / "requirements.txt"
-    print("Installing Python dependencies ...")
+    _console("Installing Python dependencies ...")
     subprocess.run([str(venv_py), "-m", "pip", "install", "-r", str(req_file)], check=True)
 
     env_file = PROJECT_ROOT / ".env"
@@ -83,7 +88,7 @@ def run_first_time_setup() -> int:
         shutil.copy2(str(env_example), str(env_file))
         if os.name != "nt":
             os.chmod(env_file, 0o600)
-        print("Created .env from .env.example (fill in IMAP & Gemini/OpenRouter keys).")
+        _console("Created .env from .env.example (fill in IMAP & Gemini/OpenRouter keys).")
 
     cfg_file = PROJECT_ROOT / "config.json"
     cfg_example = PROJECT_ROOT / "config.example.json"
@@ -91,9 +96,9 @@ def run_first_time_setup() -> int:
         shutil.copy2(str(cfg_example), str(cfg_file))
         if os.name != "nt":
             os.chmod(cfg_file, 0o600)
-        print("Created config.json from config.example.json.")
+        _console("Created config.json from config.example.json.")
 
-    print("Setup complete. Run `python3 run_pipeline.py` to open the Web Desk.")
+    _console("Setup complete. Run `python3 run_pipeline.py` to open the Web Desk.")
     return 0
 
 
@@ -115,10 +120,10 @@ def run_doctor() -> int:
     secrets = load_secrets()
     soffice = find_libreoffice(cfg["intake_and_conversion"].get("libreoffice_custom_path", ""))
 
-    print("=== OpenDesk_Subbing v2 Diagnostics ===")
-    print(f"  Python Interpreter : {sys.executable} ({sys.version.split()[0]})")
-    print("  Python Packages    : OK (fastapi, uvicorn, httpx, filelock, python-docx, pymupdf)")
-    print(
+    _console("=== OpenDesk_Subbing v2 Diagnostics ===")
+    _console(f"  Python Interpreter : {sys.executable} ({sys.version.split()[0]})")
+    _console("  Python Packages    : OK (fastapi, uvicorn, httpx, filelock, python-docx, pymupdf)")
+    _console(
         f"  LibreOffice (.doc) : {'OK (' + soffice + ')' if soffice else 'MISSING (optional; needed for legacy .doc/.rtf)'}"
     )
 
@@ -127,16 +132,16 @@ def run_doctor() -> int:
         if is_file_group_or_world_accessible(paths.env_file)
         else " (permissions OK)"
     )
-    print(f"  .env File          : {'Present' + env_perm if paths.env_file.is_file() else 'Missing (configure in UI Settings or --setup)'}")
-    print(
+    _console(f"  .env File          : {'Present' + env_perm if paths.env_file.is_file() else 'Missing (configure in UI Settings or --setup)'}")
+    _console(
         f"  IMAP Credentials   : {'Configured (' + mask_email(secrets.email_address) + ')' if secrets.has_valid_imap() else 'NOT SET'}"
     )
     providers = [p for p, ok in (("Gemini", bool(secrets.gemini_api_key)), ("OpenRouter", bool(secrets.openrouter_api_key))) if ok]
-    print(f"  LLM API Keys       : {', '.join(providers) if providers else 'NOT SET'}")
-    print(f"  Config Source      : {cfg_mgr.describe_source()}")
-    print(f"  Whitelisted Senders: {len(cfg['filtering']['allowed_senders'])}")
+    _console(f"  LLM API Keys       : {', '.join(providers) if providers else 'NOT SET'}")
+    _console(f"  Config Source      : {cfg_mgr.describe_source()}")
+    _console(f"  Whitelisted Senders: {len(cfg['filtering']['allowed_senders'])}")
     bt = cfg["batch_trigger"]
-    print(
+    _console(
         f"  Batch Trigger      : {bt['batch_trigger_count']} PRs OR {bt['max_wait_minutes']:g}m timeout "
         f"(daily flushes: {', '.join(bt['daily_flush_times']) or 'none'})"
     )
@@ -154,15 +159,15 @@ def print_status() -> int:
     summary = DeskStore().get_status_summary()
     bt = cfg["batch_trigger"]
 
-    print(f"=== OpenDesk_Subbing Status ({summary['date']}) ===")
-    print(f"  Config Source      : {cfg_mgr.describe_source()}")
-    print(f"  Queued for Edit    : {summary['queued_count']} / {bt['batch_trigger_count']} PR(s) ({summary['queued_words']} words)")
-    print(f"  Oldest Queue Wait  : {summary['oldest_wait_minutes']}m / {bt['max_wait_minutes']:g}m")
-    print(f"  Ready in Inbox     : {summary['ready_count']} (Edited today: {summary['ready_today']})")
-    print(f"  Published          : {summary['published_count']}")
-    print(f"  Needs Check        : {summary['needs_check_count']} (Today: {summary['needs_check_today']})")
-    print(f"  Duplicates Skipped : {summary['duplicates_skipped_today']} today (0 tokens)")
-    print(
+    _console(f"=== OpenDesk_Subbing Status ({summary['date']}) ===")
+    _console(f"  Config Source      : {cfg_mgr.describe_source()}")
+    _console(f"  Queued for Edit    : {summary['queued_count']} / {bt['batch_trigger_count']} PR(s) ({summary['queued_words']} words)")
+    _console(f"  Oldest Queue Wait  : {summary['oldest_wait_minutes']}m / {bt['max_wait_minutes']:g}m")
+    _console(f"  Ready in Inbox     : {summary['ready_count']} (Edited today: {summary['ready_today']})")
+    _console(f"  Published          : {summary['published_count']}")
+    _console(f"  Needs Check        : {summary['needs_check_count']} (Today: {summary['needs_check_today']})")
+    _console(f"  Duplicates Skipped : {summary['duplicates_skipped_today']} today (0 tokens)")
+    _console(
         f"  LLM Usage Today    : {summary['api_calls_today']} call(s) | "
         f"~{summary['est_input_tokens_today']:,} in / ~{summary['est_output_tokens_today']:,} out tokens"
     )
@@ -214,15 +219,15 @@ def run_web_server(*, lan: bool = False, port: int = 8765, skip_fetch: bool = Fa
     app = create_app(lan_mode=lan, enable_poller=True, skip_fetch=skip_fetch)
     url = f"http://127.0.0.1:{port}"
 
-    print(f"OpenDesk Subbing Web Desk running at {url}", flush=True)
+    _console(f"OpenDesk Subbing Web Desk running at {url}")
     if app.state.boot_config_error:
-        print(f"WARNING: config.json error ({app.state.boot_config_error}) — fix in UI Settings.", flush=True)
+        _console(f"WARNING: config.json error ({app.state.boot_config_error}) - fix in UI Settings.")
     if lan:
         lan_ip = _detect_lan_ip()
         lan_url = f"http://{lan_ip}:{port}" if lan_ip else f"http://<your-lan-ip>:{port}"
         pin = app.state.active_pin
         source_note = "(auto-generated for this session; set DESK_PIN in .env to persist)" if app.state.pin_autogenerated else "(loaded from DESK_PIN in .env)"
-        print(f"LAN mode enabled: {lan_url} (listening on 0.0.0.0:{port}). Shared Desk PIN: {pin} {source_note}", flush=True)
+        _console(f"LAN mode enabled: {lan_url} (listening on 0.0.0.0:{port}). Shared Desk PIN: {pin} {source_note}")
 
     if not no_open and not lan:
         def _open_browser() -> None:
@@ -281,7 +286,7 @@ def main() -> int:
             no_open=args.no_open,
         )
     except ConfigError as cerr:
-        print(f"CONFIG_ERROR: {cerr}", file=sys.stderr, flush=True)
+        _console(f"CONFIG_ERROR: {cerr}", err=True)
         return 2
 
 

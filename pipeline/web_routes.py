@@ -28,8 +28,13 @@ from .export_docx import (
     build_story_zip_bytes,
 )
 from .extractor import find_libreoffice
-from .intake import MAX_ZIP_BYTES, UploadTooLargeError, ingest_uploaded_pr, test_imap_connection
-from .intake_upload import UPLOAD_CHUNK_BYTES
+from .intake import (
+    MAX_ZIP_BYTES,
+    UPLOAD_CHUNK_BYTES,
+    UploadTooLargeError,
+    ingest_uploaded_pr,
+    test_imap_connection,
+)
 from .scheduler import reedit_single_story, run_cycle, run_pending_batches_if_triggered
 from .store_schema import StoryConflictError
 from .utils import atomic_write_text, find_blob_path, get_paths, safe_slug
@@ -37,7 +42,7 @@ from .web_runtime import (
     DeskRuntime,
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
-    _content_disposition,
+    content_disposition,
 )
 
 
@@ -232,7 +237,8 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
         finally:
             rt.release_stories(claimed)
         if not res.get("ok"):
-            raise HTTPException(status_code=400, detail=res.get("error", "Re-edit failed."))
+            status_code = 409 if res.get("conflict") else 400
+            raise HTTPException(status_code=status_code, detail=res.get("error", "Re-edit failed."))
         story = res["story"]
         story["clean_cms_text"] = build_clean_cms_text(story)
         return story
@@ -303,7 +309,7 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
         return Response(
             content=raw,
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            headers={"Content-Disposition": _content_disposition("attachment", f"{slug}.docx")},
+            headers={"Content-Disposition": content_disposition("attachment", f"{slug}.docx")},
         )
 
     @router.get("/api/stories/{story_id}/export/zip")
@@ -316,7 +322,7 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
         return Response(
             content=raw,
             media_type="application/zip",
-            headers={"Content-Disposition": _content_disposition("attachment", f"{slug}.zip")},
+            headers={"Content-Disposition": content_disposition("attachment", f"{slug}.zip")},
         )
 
     @router.get("/api/blobs/{sha256}")
@@ -332,7 +338,7 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
             path=str(blob_path),
             media_type=att["mime_type"],
             headers={
-                "Content-Disposition": _content_disposition(disp_type, att["original_filename"]),
+                "Content-Disposition": content_disposition(disp_type, att["original_filename"]),
                 "Cache-Control": "private, max-age=31536000, immutable",
                 "X-Content-Type-Options": "nosniff",
             },
@@ -353,8 +359,6 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
                 force_flush=False,
                 transport=rt.llm_transport,
                 stop_event=rt.stop_event,
-                claim_stories_fn=rt.claim_stories,
-                release_stories_fn=rt.release_stories,
             )
 
         return rt.run_worker("fetching", _do_fetch)
@@ -373,8 +377,6 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
                 force_flush=True,
                 transport=rt.llm_transport,
                 stop_event=rt.stop_event,
-                claim_stories_fn=rt.claim_stories,
-                release_stories_fn=rt.release_stories,
             )
 
         return rt.run_worker("editing", _do_flush)

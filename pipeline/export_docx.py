@@ -14,11 +14,16 @@ from typing import Any
 import zipfile
 
 import docx
+from docx.document import Document as DocxDocument
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Mm, Pt, RGBColor
+from docx.styles.style import _ParagraphStyle
+from docx.table import _Cell
+from docx.text.paragraph import Paragraph
+from docx.text.run import Run
 
 from .utils import find_blob_path, safe_slug
 
@@ -82,7 +87,7 @@ def build_clean_cms_text(story: dict[str, Any]) -> str:
 
 
 def _set_run_font(
-    run: docx.text.run.Run,
+    run: Run,
     font_name: str,
     size_pt: float,
     *,
@@ -109,7 +114,7 @@ def _set_run_font(
 
 
 def _append_script_aware_runs(
-    paragraph: docx.text.paragraph.Paragraph,
+    paragraph: Paragraph,
     text: str,
     size_pt: float,
     *,
@@ -135,7 +140,7 @@ def _append_script_aware_runs(
 
 
 def _append_formatted_runs(
-    paragraph: docx.text.paragraph.Paragraph,
+    paragraph: Paragraph,
     text: str,
     size_pt: float,
     *,
@@ -169,7 +174,7 @@ def _append_formatted_runs(
 
 
 def _style_callout_cell(
-    cell: docx.table._Cell,
+    cell: _Cell,
     *,
     fill_hex: str,
     border_hex: str,
@@ -203,7 +208,7 @@ def _style_callout_cell(
 
 
 def _add_editorial_box(
-    doc: docx.document.Document,
+    doc: DocxDocument,
     *,
     title: str,
     items: list[str],
@@ -275,8 +280,9 @@ def build_newsroom_docx_bytes(
         section.right_margin = Mm(24)
 
     normal = doc.styles["Normal"]
-    normal.font.name = LATIN_FONT
-    normal.font.size = Pt(12)
+    if isinstance(normal, _ParagraphStyle):
+        normal.font.name = LATIN_FONT
+        normal.font.size = Pt(12)
 
     related = related_stories or []
     if related:

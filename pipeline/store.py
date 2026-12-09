@@ -14,7 +14,8 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Iterator
+import time
+from typing import Any, Iterator, Literal
 
 from .dedup import (
     DedupDecision,
@@ -24,18 +25,17 @@ from .dedup import (
     normalize_for_shingles,
     shingle_containment,
 )
-from .extractor import detect_language
 from .store_schema import (
     StoryConflictError,
     VALID_STATUSES,
-    _loads_list,
-    _row_to_story_dict,
     count_story_flags,
-    import_v1_archive_ledger,
     init_database,
+    loads_json_list,
+    row_to_story_dict,
     sql_has_unchecked_flags,
 )
 from .utils import (
+    detect_language,
     find_blob_path,
     get_paths,
     log_event,
@@ -55,7 +55,11 @@ class DeskStore:
         self._local = threading.local()
         self._init_db()
 
-    def _open_connection(self, *, isolation_level: str | None = "") -> sqlite3.Connection:
+    def _open_connection(
+        self,
+        *,
+        isolation_level: Literal["DEFERRED", "EXCLUSIVE", "IMMEDIATE"] | None = "DEFERRED",
+    ) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=isolation_level)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON;")
@@ -104,13 +108,8 @@ class DeskStore:
     def _init_db(self) -> None:
         with self._connect() as conn:
             init_database(conn)
-            imported = import_v1_archive_ledger(
-                conn, self.db_path.parent / "archive_ledger.db", now_iso()
-            )
-            if imported > 0:
-                log_event("V1_LEDGER_IMPORTED", f"Imported {imported} seen email(s) from v1 archive_ledger.db")
 
-    # ---------------- KV State ----------------
+    # ---------------- KV State & Cross-Process Story Leases ----------------
     def kv_get(self, key: str, default: Any = None) -> Any:
         with self._connect() as conn:
             row = conn.execute(
@@ -139,6 +138,57 @@ class DeskStore:
     def kv_delete(self, key: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM kv_state WHERE key = ?", (key,))
+
+    def claim_stories(self, story_ids: list[str], *, ttl_seconds: float = 600.0) -> list[str]:
+        """Atomically claim `story_ids` not currently leased in SQLite (coordinates across processes)."""
+        now_ts = time.time()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM kv_state WHERE key = 'active_story_leases'"
+            ).fetchone()
+            raw_leases = json.loads(row["value_json"]) if row else {}
+            leases = {
+                str(k): float(exp)
+                for k, exp in (raw_leases.items() if isinstance(raw_leases, dict) else ())
+                if float(exp) > now_ts
+            }
+            claimed = [sid for sid in story_ids if sid and sid not in leases]
+            exp_ts = now_ts + ttl_seconds
+            for sid in claimed:
+                leases[sid] = exp_ts
+            conn.execute(
+                """
+                INSERT INTO kv_state (key, value_json, updated_at)
+                VALUES ('active_story_leases', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (json.dumps(leases), now_iso()),
+            )
+            return claimed
+
+    def release_stories(self, story_ids: list[str]) -> None:
+        if not story_ids:
+            return
+        now_ts = time.time()
+        drop = set(story_ids)
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM kv_state WHERE key = 'active_story_leases'"
+            ).fetchone()
+            if row is None:
+                return
+            raw_leases = json.loads(row["value_json"])
+            leases = {
+                str(k): float(exp)
+                for k, exp in (raw_leases.items() if isinstance(raw_leases, dict) else ())
+                if k not in drop and float(exp) > now_ts
+            }
+            conn.execute(
+                "UPDATE kv_state SET value_json = ?, updated_at = ? WHERE key = 'active_story_leases'",
+                (json.dumps(leases), now_iso()),
+            )
 
     # ---------------- Ticket Allocation ----------------
     def allocate_ticket_id(self, day_date: str | None = None) -> tuple[str, int, str]:
@@ -314,7 +364,7 @@ class DeskStore:
             (shingle_cutoff,),
         ).fetchall()
         for row in (*rows_4a, *del_rows_4a):
-            score = shingle_containment(shingles, _loads_list(row["shingles_json"]))
+            score = shingle_containment(shingles, loads_json_list(row["shingles_json"]))
             if score > best_shingle[0]:
                 best_shingle = (score, dict(row))
 
@@ -471,7 +521,7 @@ class DeskStore:
                 ),
             )
             row = conn.execute("SELECT * FROM stories WHERE id = ?", (story_id,)).fetchone()
-        return _row_to_story_dict(row)
+        return row_to_story_dict(row)
 
     def add_attachment(
         self,
@@ -562,7 +612,7 @@ class DeskStore:
                 ORDER BY created_at ASC, id ASC
                 """
             ).fetchall()
-        return [_row_to_story_dict(r) for r in rows]
+        return [row_to_story_dict(r) for r in rows]
 
     @staticmethod
     def _build_list_where_clause(
@@ -691,7 +741,7 @@ class DeskStore:
             row = conn.execute("SELECT * FROM stories WHERE id = ?", (story_id,)).fetchone()
             if row is None:
                 return None
-            story = _row_to_story_dict(row)
+            story = row_to_story_dict(row)
             # Remove bulky dedup JSON blobs from API response
             story.pop("shingles_json", None)
             story.pop("anchors_json", None)
@@ -758,12 +808,16 @@ class DeskStore:
         model: str,
         expected_status: str | None = "QUEUED",
         expected_updated_at: str | None = None,
+        expected_revision: int | None = None,
         force_overwrite: bool = False,
     ) -> bool:
         """Persist LLM output. Guards against overwriting editor-modified or non-queued stories unless `force_overwrite=True`."""
         ts = now_iso()
         where_clauses = ["id = ?"]
         where_params: list[Any] = [story_id]
+        if expected_revision is not None:
+            where_clauses.append("revision = ?")
+            where_params.append(int(expected_revision))
         if not force_overwrite:
             where_clauses.append("editor_edited = 0")
             if expected_status is not None:

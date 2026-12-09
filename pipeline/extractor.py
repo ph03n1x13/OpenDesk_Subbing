@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import docx
+from docx.document import Document as DocxDocument
 from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
@@ -34,7 +35,7 @@ try:
 except ImportError:  # pragma: no cover
     import fitz as pymupdf  # type: ignore[no-redef]
 
-from .utils import log_event, sha256_bytes
+from .utils import detect_language, log_event, sha256_bytes
 
 # Legacy ANSI / broken glyph characters commonly emitted by non-Unicode Bijoy fonts
 LEGACY_GARBLED_CHARS = set("†‡ˆ‰Š‹ŒŽ™š›œžŸ¡¢¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿„˜ƒ")
@@ -337,7 +338,7 @@ def extract_pdf_text(file_path: Path) -> str:
         raw_pages: list[list[str]] = []
         for page in pdf_doc:
             page_str = page.get_text("text", sort=False)
-            if page_str and page_str.strip():
+            if isinstance(page_str, str) and page_str.strip():
                 lines = [ln.strip() for ln in page_str.splitlines() if ln.strip()]
                 if lines:
                     raw_pages.append(lines)
@@ -423,7 +424,7 @@ def _style_chain_fonts(style: Any) -> list[str]:
     return []
 
 
-def _doc_default_fonts(document: docx.document.Document) -> list[str]:
+def _doc_default_fonts(document: DocxDocument) -> list[str]:
     styles_el = document.styles._element
     doc_defaults = styles_el.find(qn("w:docDefaults"))
     if doc_defaults is None:
@@ -531,19 +532,6 @@ def check_text_health(text: str, max_words: int = 15000) -> tuple[bool, str]:
         )
 
     return True, "OK"
-
-
-def detect_language(text: str) -> str:
-    """
-    Classify clean extracted text as English (`'en'`) or UTF-8 Bengali (`'bn'`)
-    by counting Latin letters vs Bengali Unicode block characters (`U+0980..U+09FF`).
-    """
-    latin_chars = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
-    bangla_chars = sum(1 for ch in text if "\u0980" <= ch <= "\u09FF")
-    total_alpha = latin_chars + bangla_chars
-    if total_alpha == 0:
-        return "en"
-    return "en" if (latin_chars / total_alpha) >= 0.55 else "bn"
 
 
 def extract_and_select_primary(

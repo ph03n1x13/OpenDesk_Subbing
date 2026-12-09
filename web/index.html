@@ -19,9 +19,7 @@
         var splitMaxMap = { narrow: "1120px", editorial: "1360px", wide: "1580px", full: "100%" };
         var raw = localStorage.getItem("opendesk_appearance_v1");
         var cfg = raw ? JSON.parse(raw) : null;
-        var scheme = cfg && validSchemes[cfg.scheme]
-          ? cfg.scheme
-          : (localStorage.getItem("opendesk_theme") === "dark" ? "ink" : "paper");
+        var scheme = cfg && validSchemes[cfg.scheme] ? cfg.scheme : "paper";
         var root = document.documentElement;
         root.dataset.scheme = scheme;
         root.dataset.theme = darkSchemes[scheme] ? "dark" : "light";

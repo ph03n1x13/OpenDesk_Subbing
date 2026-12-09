@@ -1,8 +1,8 @@
 // web/js/appearance.js — Client-side Typography, Spacing & Color Scheme Engine
 
-export const APPEARANCE_STORAGE_KEY = "opendesk_appearance_v1";
+const APPEARANCE_STORAGE_KEY = "opendesk_appearance_v1";
 
-export const APPEARANCE_DEFAULTS = Object.freeze({
+const APPEARANCE_DEFAULTS = Object.freeze({
   scheme: "paper",
   font: "plex",
   copySize: 17,
@@ -196,7 +196,7 @@ export function getFontPreset(fontId) {
   return FONT_MAP.get(fontId) || FONT_MAP.get(APPEARANCE_DEFAULTS.font);
 }
 
-export function normalizeAppearance(raw = {}) {
+function normalizeAppearance(raw = {}) {
   const obj = raw && typeof raw === "object" ? raw : {};
   const scheme = SCHEME_MAP.has(obj.scheme) ? obj.scheme : APPEARANCE_DEFAULTS.scheme;
   const font = FONT_MAP.has(obj.font) ? obj.font : APPEARANCE_DEFAULTS.font;
@@ -240,17 +240,13 @@ export function loadAppearance() {
     if (raw) {
       return normalizeAppearance(JSON.parse(raw));
     }
-    const legacy = localStorage.getItem("opendesk_theme");
-    if (legacy === "dark") {
-      return normalizeAppearance({ ...APPEARANCE_DEFAULTS, scheme: "ink" });
-    }
   } catch {
     // Ignore storage read/JSON errors
   }
   return { ...APPEARANCE_DEFAULTS };
 }
 
-export function ensureFontLoaded(fontId) {
+function ensureFontLoaded(fontId) {
   const preset = getFontPreset(fontId);
   if (!preset || !preset.googleFontHref) return;
   const selector = `link[data-font-preset="${preset.id}"]`;
@@ -316,7 +312,6 @@ export function applyAppearance(patchOrFull = {}, { persist = true, suppressTran
   if (persist) {
     try {
       localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(next));
-      localStorage.setItem("opendesk_theme", schemeMeta.mode);
     } catch {
       // Ignore storage quota errors
     }

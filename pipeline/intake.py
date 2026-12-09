@@ -26,19 +26,7 @@ from .extractor import (
 )
 from .intake_imap import (
     FORWARDED_FROM_RE,
-    HEADER_FETCH_BATCH_SIZE,
-    IMAP_MONTHS,
-    UID_IN_FETCH_RE,
-    _extract_sender_from_header,
-    _first_fetch_payload,
-    _format_imap_date,
-    _guess_mime,
-    _parse_batched_header_fetch,
-    _parse_email_date_iso,
-    decode_mime_header,
     extract_email_addr,
-    extract_email_body,
-    is_blacklisted,
     is_valid_press_photo,
     poll_mailbox_impl,
     strip_signature_for_note,
@@ -46,10 +34,8 @@ from .intake_imap import (
 )
 from .intake_upload import (
     MAX_ZIP_BYTES,
-    MAX_ZIP_FILES,
+    UPLOAD_CHUNK_BYTES,
     UploadTooLargeError,
-    _expand_uploaded_files,
-    _normalize_stem,
     ingest_uploaded_pr_impl,
 )
 from .store import DeskStore
@@ -57,6 +43,7 @@ from .utils import (
     atomic_write_bytes,
     atomic_write_text,
     get_paths,
+    guess_mime,
     log_event,
     now_iso,
     safe_filename,
@@ -65,21 +52,14 @@ from .utils import (
 
 __all__ = [
     "FORWARDED_FROM_RE",
-    "HEADER_FETCH_BATCH_SIZE",
-    "IMAP_MONTHS",
     "MAX_ZIP_BYTES",
-    "MAX_ZIP_FILES",
-    "UID_IN_FETCH_RE",
+    "UPLOAD_CHUNK_BYTES",
     "UploadTooLargeError",
-    "decode_mime_header",
     "extract_email_addr",
-    "extract_email_body",
     "ingest_bundle",
     "ingest_uploaded_pr",
-    "is_blacklisted",
     "is_valid_press_photo",
     "poll_mailbox",
-    "strip_signature_for_note",
     "test_imap_connection",
 ]
 
@@ -100,7 +80,7 @@ def _prepare_saved_blobs(
             {
                 "role": "source_doc",
                 "original_filename": fname,
-                "mime_type": doc.get("mime_type") or _guess_mime(fname),
+                "mime_type": doc.get("mime_type") or guess_mime(fname),
                 "sha256": digest,
                 "size_bytes": len(data),
                 "width_px": None,
@@ -115,7 +95,7 @@ def _prepare_saved_blobs(
             {
                 "role": "photo",
                 "original_filename": fname,
-                "mime_type": photo.get("mime_type") or _guess_mime(fname, "image/jpeg"),
+                "mime_type": photo.get("mime_type") or guess_mime(fname, "image/jpeg"),
                 "sha256": digest,
                 "size_bytes": len(data),
                 "width_px": photo.get("width_px"),

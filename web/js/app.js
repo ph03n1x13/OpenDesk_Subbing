@@ -207,18 +207,6 @@ function setActiveViewTab(viewName) {
   });
 }
 
-function countUncheckedFlags(detail) {
-  const flags = detail.flags || [];
-  const checked = new Set(detail.checked_flags || []);
-  let count = 0;
-  flags.forEach((f, idx) => {
-    if (f && !String(f).trim().toLowerCase().startsWith("none:") && !checked.has(idx)) {
-      count += 1;
-    }
-  });
-  return count;
-}
-
 function renderStoryList({ scrollSelected = false } = {}) {
   const hadFocusInList =
     document.activeElement && dom.storyList.contains(document.activeElement);
@@ -338,7 +326,7 @@ function mountStoryDetail(detail) {
   state.storyController = renderStoryWorkspace(dom.workspacePane, detail, {
     onStoryUpdated: (updated, opts = {}) => {
       const idx = state.stories.findIndex((s) => s.id === updated.id);
-      const nextUnchecked = countUncheckedFlags(updated);
+      const nextUnchecked = updated.unchecked_flag_count ?? 0;
       let flagBucketChanged = false;
       if (idx !== -1) {
         const prevUnchecked = state.stories[idx].unchecked_flag_count || 0;

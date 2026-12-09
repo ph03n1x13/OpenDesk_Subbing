@@ -6,8 +6,6 @@ import json
 import unittest
 from unittest.mock import patch
 
-import httpx
-
 from pipeline.config import DEFAULT_CONFIG, Secrets
 from pipeline.llm_client import BATCH_JSON_SCHEMA, STRUCTURED_BATCH_DIRECTIVE, run_structured_batch
 from tests.harness import DeskHarness

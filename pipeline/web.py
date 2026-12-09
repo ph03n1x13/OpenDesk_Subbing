@@ -27,16 +27,12 @@ from .web_runtime import (
     LOCAL_ALLOWED_HOSTS,
     MUTATING_METHODS,
     SESSION_COOKIE_NAME,
-    _content_disposition,
-    _origin_matches_host,
-    _parse_host_header,
+    origin_matches_host,
+    parse_host_header,
 )
 
 __all__ = [
     "SESSION_COOKIE_NAME",
-    "_content_disposition",
-    "_origin_matches_host",
-    "_parse_host_header",
     "create_app",
 ]
 
@@ -45,7 +41,7 @@ def _check_security_and_auth(request: Request, rt: DeskRuntime) -> JSONResponse 
     """Enforce localhost Host allowlist, CSRF Origin/Sec-Fetch-Site checks, and LAN PIN auth."""
     host_header = request.headers.get("host", "")
     if not rt.lan_mode and host_header:
-        req_hostname, _ = _parse_host_header(host_header)
+        req_hostname, _ = parse_host_header(host_header)
         if req_hostname not in LOCAL_ALLOWED_HOSTS:
             return JSONResponse(status_code=403, content={"detail": "Invalid Host header for local desk."})
 
@@ -54,7 +50,7 @@ def _check_security_and_auth(request: Request, rt: DeskRuntime) -> JSONResponse 
         if sec_fetch_site == "cross-site":
             return JSONResponse(status_code=403, content={"detail": "Cross-site request blocked."})
         origin_hdr = request.headers.get("origin")
-        if origin_hdr is not None and not _origin_matches_host(origin_hdr, host_header, request.url.scheme):
+        if origin_hdr is not None and not origin_matches_host(origin_hdr, host_header, request.url.scheme):
             return JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked."})
 
     if rt.lan_mode and request.url.path.startswith("/api/"):

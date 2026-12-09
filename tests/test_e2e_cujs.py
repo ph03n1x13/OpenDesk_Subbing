@@ -58,6 +58,7 @@ class EndToEndCUJTests(unittest.TestCase):
             stories = h.store.list_stories(view="ready")
             self.assertEqual(len(stories), 1)
             detail = h.store.get_story_detail(stories[0]["id"])
+            assert detail is not None
             self.assertEqual(detail["detected_language"], "en")
             self.assertEqual(detail["primary_filename"], "English_PR.docx")
             photos = [a for a in detail["attachments"] if a["role"] == "photo"]
@@ -86,6 +87,7 @@ class EndToEndCUJTests(unittest.TestCase):
             res = h.run_cycle(force_flush=True)
             self.assertEqual(res["edited"], 1)
             detail = h.store.get_story_detail(h.store.list_stories(view="ready")[0]["id"])
+            assert detail is not None
             self.assertEqual(detail["detected_language"], "bn")
             self.assertTrue(any("মোঃ শফিকুল ইসলাম" in f for f in detail["flags"]))
 
@@ -151,6 +153,7 @@ class EndToEndCUJTests(unittest.TestCase):
 
             # Verify rescued photo & live related story on A
             detail = h.store.get_story_detail(primary_id)
+            assert detail is not None
             photos = [a for a in detail["attachments"] if a["role"] == "photo"]
             self.assertEqual(len(photos), 1)
             self.assertEqual(photos[0]["original_filename"], "rescued_signing.png")

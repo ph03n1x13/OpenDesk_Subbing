@@ -24,22 +24,24 @@ from .utils import get_paths, log_event
 # 1. STRUCTURED OUTPUT SCHEMAS (PYDANTIC + JSON SCHEMA)
 # ---------------------------------------------------------------------------
 class EditedStoryItem(BaseModel):
-    ticket_id: str = Field(description="Exact ticket_id from the input press release")
-    headline: str = Field(description="Crisp, factual, sentence-case British English headline")
+    ticket_id: str = Field(description="Exact ticket_id from the input press release.")
+    headline: str = Field(
+        description="Crisp, factual, active-voice, sentence-case British English headline with key figure or concrete action."
+    )
     subhead: str = Field(
         default="",
-        description="Optional secondary angle subhead; empty string if not needed",
+        description="Optional secondary-angle subhead (never repeating headline words); empty string if not needed.",
     )
     body_paragraphs: list[str] = Field(
-        description="Inverted-pyramid British English news paragraphs (plain text, no markdown)"
+        description="Inverted-pyramid British English news paragraphs (plain newspaper prose, no markdown)."
     )
     statistics: list[str] = Field(
         default_factory=list,
-        description="Key figures with unit, period, and source; empty list if zero figures",
+        description="Key figures with unit, reporting period, and source; empty list if zero figures.",
     )
     to_check: list[str] = Field(
         default_factory=list,
-        description="Missing 5W1H, figure/date inconsistencies, missing right of reply, buried hard-news angles, or uncertain Bengali name transliterations with original Bengali in brackets",
+        description="Missing 5W1H (e.g. vague date like 'yesterday', missing venue/location), figure/date/title inconsistencies, missing right of reply, buried hard-news angles (prefixed 'HIDDEN HARD-NEWS ANGLE:'), or uncertain Bengali name transliterations with original Bengali in brackets.",
     )
 
 
@@ -47,58 +49,33 @@ class BatchEditOutput(BaseModel):
     stories: list[EditedStoryItem]
 
 
-BATCH_JSON_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "stories": {
-            "type": "array",
-            "description": "One edited story entry for each input press release ticket_id.",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "ticket_id": {
-                        "type": "string",
-                        "description": "Exact ticket_id from the input press release.",
-                    },
-                    "headline": {
-                        "type": "string",
-                        "description": "Crisp, factual, active-voice, sentence-case British English headline with key figure or concrete action.",
-                    },
-                    "subhead": {
-                        "type": "string",
-                        "description": "Optional secondary-angle subhead (never repeating headline words); empty string if not needed.",
-                    },
-                    "body_paragraphs": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Inverted-pyramid British English news paragraphs (plain newspaper prose, no markdown).",
-                    },
-                    "statistics": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Key figures with unit, reporting period, and source; empty list if zero figures.",
-                    },
-                    "to_check": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Missing 5W1H (e.g. vague date like 'yesterday', missing venue/location), figure/date/title inconsistencies, missing right of reply, buried hard-news angles (prefixed 'HIDDEN HARD-NEWS ANGLE:'), or uncertain Bengali name transliterations with original Bengali in brackets.",
-                    },
+def _build_batch_json_schema() -> dict[str, Any]:
+    """Derive strict Gemini/OpenRouter JSON Schema directly from `EditedStoryItem`."""
+    raw_props = EditedStoryItem.model_json_schema()["properties"]
+    clean_props = {
+        key: {k: v for k, v in spec.items() if k not in ("title", "default")}
+        for key, spec in raw_props.items()
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "stories": {
+                "type": "array",
+                "description": "One edited story entry for each input press release ticket_id.",
+                "items": {
+                    "type": "object",
+                    "properties": clean_props,
+                    "required": list(clean_props.keys()),
+                    "additionalProperties": False,
                 },
-                "required": [
-                    "ticket_id",
-                    "headline",
-                    "subhead",
-                    "body_paragraphs",
-                    "statistics",
-                    "to_check",
-                ],
-                "additionalProperties": False,
-            },
-        }
-    },
-    "required": ["stories"],
-    "additionalProperties": False,
-}
+            }
+        },
+        "required": ["stories"],
+        "additionalProperties": False,
+    }
+
+
+BATCH_JSON_SCHEMA: dict[str, Any] = _build_batch_json_schema()
 
 STRUCTURED_BATCH_DIRECTIVE = """
 # AUTOMATED STRUCTURED JSON EDITORIAL PROTOCOL (MANDATORY)

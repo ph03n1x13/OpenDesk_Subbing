@@ -5,12 +5,32 @@ import { autoResize, copyTextToClipboard, el } from "./dom.js";
 import { buildStoryBanners } from "./story_banners.js";
 import { buildStoryMediaTab } from "./story_media.js";
 
+const INLINE_MD_TOKEN_RE = /(\*\*[^*\n]+\*\*|\*(?!\s)[^*\n]+(?<!\s)\*|`[^`\n]+`)/;
+
+function stripInlineMarkdown(text) {
+  let cleaned = String(text || "").replace(/^\s*#{1,6}\s*/, "").trim();
+  while (true) {
+    const next = cleaned
+      .split(INLINE_MD_TOKEN_RE)
+      .map((tok) => {
+        if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) return tok.slice(2, -2);
+        if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) return tok.slice(1, -1);
+        if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) return tok.slice(1, -1);
+        return tok;
+      })
+      .join("")
+      .trim();
+    if (next === cleaned) return next;
+    cleaned = next;
+  }
+}
+
 export function buildCmsTextFromFields(headline, subhead, bodyText) {
-  const h = (headline || "").trim();
-  const s = (subhead || "").trim();
+  const h = stripInlineMarkdown(headline);
+  const s = stripInlineMarkdown(subhead);
   const paras = (bodyText || "")
     .split(/\n{2,}/)
-    .map((p) => p.trim())
+    .map((p) => stripInlineMarkdown(p))
     .filter(Boolean);
   const head = s ? `${h}\n${s}` : h;
   return [head, ...paras].filter(Boolean).join("\n\n");
@@ -274,7 +294,9 @@ export function renderStoryWorkspace(container, story, callbacks) {
     if (dirty || saving) await saveEditsNow({ interactive: true });
     if (conflictStory) return;
     const text = isCopyEditable
-      ? buildCmsTextFromFields(draftHeadline, draftSubhead, draftBody)
+      ? (!dirty && story.clean_cms_text
+          ? story.clean_cms_text
+          : buildCmsTextFromFields(draftHeadline, draftSubhead, draftBody))
       : story.raw_text || "";
     if (!text.trim()) {
       onToast("Nothing to copy yet.");

@@ -9,7 +9,6 @@ import unittest
 from pipeline.extractor import (
     extract_and_select_primary,
     extract_docx_text,
-    extract_pdf_text,
     extract_txt_file,
     find_libreoffice,
 )
