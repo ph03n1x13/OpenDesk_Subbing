@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from . import __version__
@@ -172,8 +172,8 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
         detail["clean_cms_text"] = build_clean_cms_text(detail)
         return detail
 
-    @router.patch("/api/stories/{story_id}")
-    def api_patch_story(story_id: str, payload: StoryPatchPayload) -> dict[str, Any]:
+    @router.patch("/api/stories/{story_id}", response_model=None)
+    def api_patch_story(story_id: str, payload: StoryPatchPayload) -> dict[str, Any] | JSONResponse:
         try:
             updated = rt.store.update_story_manual(
                 story_id,
@@ -188,7 +188,13 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
                 expected_revision=payload.expected_revision,
             )
         except StoryConflictError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            curr = exc.current_story
+            if curr is not None:
+                curr["clean_cms_text"] = build_clean_cms_text(curr)
+            return JSONResponse(
+                status_code=409,
+                content={"detail": str(exc), "current": curr},
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if updated is None:
@@ -207,15 +213,24 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
         cfg, cfg_err = rt.safe_get_config()
         if cfg_err:
             raise HTTPException(status_code=400, detail=f"Fix config.json in Settings first: {cfg_err}")
-        secrets = load_secrets()
-        res = reedit_single_story(
-            story_id,
-            config=cfg,
-            secrets=secrets,
-            store=rt.store,
-            extra_instruction=payload.instruction,
-            transport=rt.llm_transport,
-        )
+        claimed = rt.claim_stories([story_id])
+        if not claimed:
+            raise HTTPException(
+                status_code=409,
+                detail="This story is currently being edited by an active batch; try again in a moment.",
+            )
+        try:
+            secrets = load_secrets()
+            res = reedit_single_story(
+                story_id,
+                config=cfg,
+                secrets=secrets,
+                store=rt.store,
+                extra_instruction=payload.instruction,
+                transport=rt.llm_transport,
+            )
+        finally:
+            rt.release_stories(claimed)
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("error", "Re-edit failed."))
         story = res["story"]
@@ -325,7 +340,7 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
 
     @router.post("/api/actions/fetch")
     def api_action_fetch() -> dict[str, Any]:
-        def _do_fetch(cooldown_fn: Any) -> dict[str, Any]:
+        def _do_fetch() -> dict[str, Any]:
             cfg, cfg_err = rt.safe_get_config()
             if cfg_err:
                 raise HTTPException(status_code=400, detail=f"Fix config.json in Settings first: {cfg_err}")
@@ -338,14 +353,15 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
                 force_flush=False,
                 transport=rt.llm_transport,
                 stop_event=rt.stop_event,
-                cooldown_fn=cooldown_fn,
+                claim_stories_fn=rt.claim_stories,
+                release_stories_fn=rt.release_stories,
             )
 
         return rt.run_worker("fetching", _do_fetch)
 
     @router.post("/api/actions/flush")
     def api_action_flush() -> dict[str, Any]:
-        def _do_flush(cooldown_fn: Any) -> dict[str, Any]:
+        def _do_flush() -> dict[str, Any]:
             cfg, cfg_err = rt.safe_get_config()
             if cfg_err:
                 raise HTTPException(status_code=400, detail=f"Fix config.json in Settings first: {cfg_err}")
@@ -357,7 +373,8 @@ def build_stories_router(rt: DeskRuntime) -> APIRouter:
                 force_flush=True,
                 transport=rt.llm_transport,
                 stop_event=rt.stop_event,
-                cooldown_fn=cooldown_fn,
+                claim_stories_fn=rt.claim_stories,
+                release_stories_fn=rt.release_stories,
             )
 
         return rt.run_worker("editing", _do_flush)

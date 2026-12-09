@@ -84,6 +84,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
     onSelectStory,
     onToast,
     onOpenLightbox,
+    onIdleClean = null,
     initialTab = null,
     compareRelatedId = null,
   } = callbacks;
@@ -96,6 +97,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
   let dirty = false;
   let saving = false;
   let pendingSave = false;
+  let conflictStory = null;
   let destroyed = false;
   let rev = 0;
   let savedRev = 0;
@@ -129,9 +131,24 @@ export function renderStoryWorkspace(container, story, callbacks) {
     }
   }
 
+  function hasEditorFocus() {
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    return Boolean(active && container.contains(active) && active.tagName === "TEXTAREA");
+  }
+
+  function handleFocusOut() {
+    setTimeout(() => {
+      if (!destroyed && !dirty && !saving && !pendingSave && !conflictStory && !hasEditorFocus() && onIdleClean) {
+        onIdleClean();
+      }
+    }, 0);
+  }
+  container.addEventListener("focusout", handleFocusOut);
+
   function destroy() {
     destroyed = true;
     clearSaveTimer();
+    container.removeEventListener("focusout", handleFocusOut);
     if (confirmDeleteTimer) {
       clearTimeout(confirmDeleteTimer);
       confirmDeleteTimer = null;
@@ -142,9 +159,30 @@ export function renderStoryWorkspace(container, story, callbacks) {
     }
   }
 
-  async function saveEditsNow() {
+  async function saveEditsNow({ interactive = false } = {}) {
     if (!isCopyEditable || destroyed) return;
     clearSaveTimer();
+    if (conflictStory) {
+      if (interactive && typeof window !== "undefined" && typeof window.confirm === "function" && conflictStory.revision) {
+        const overwrite = window.confirm(
+          "This story was updated in another session. Click OK to overwrite with your draft, or Cancel to load the latest version."
+        );
+        if (overwrite) {
+          story = { ...story, revision: conflictStory.revision };
+          conflictStory = null;
+        } else {
+          const latest = conflictStory;
+          conflictStory = null;
+          dirty = false;
+          savedRev = rev;
+          story = latest;
+          onStoryUpdated(latest, { quiet: false });
+          return;
+        }
+      } else {
+        return;
+      }
+    }
     if (saving) {
       if (dirty || rev > savedRev) pendingSave = true;
       if (currentSavePromise) await currentSavePromise;
@@ -159,6 +197,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
       const snapHeadline = draftHeadline;
       const snapSubhead = draftSubhead;
       const snapBody = draftBody;
+      let failed = false;
       try {
         const paras = snapBody
           .split(/\n{2,}/)
@@ -170,6 +209,7 @@ export function renderStoryWorkspace(container, story, callbacks) {
           body_paragraphs: paras,
           expected_revision: story.revision,
         });
+        conflictStory = null;
         savedRev = snapRev;
         if (rev === snapRev) {
           dirty = false;
@@ -183,14 +223,30 @@ export function renderStoryWorkspace(container, story, callbacks) {
           onStoryUpdated(updated, { quiet: true });
         }
       } catch (err) {
-        setSaveIndicator("Save failed");
+        failed = true;
+        if (err && err.status === 409) {
+          conflictStory = (err.data && err.data.current) || { id: story.id };
+          setSaveIndicator("Conflict — reload story");
+        } else {
+          setSaveIndicator("Save failed");
+        }
         if (!destroyed) onToast(err.message);
       } finally {
         saving = false;
         currentSavePromise = null;
-        if (!destroyed && (pendingSave || rev > savedRev)) {
-          pendingSave = false;
-          await saveEditsNow();
+        const newerEditsArrived = pendingSave || rev > snapRev;
+        pendingSave = false;
+        if (!destroyed && !conflictStory && newerEditsArrived) {
+          if (failed) {
+            saveTimer = setTimeout(() => {
+              saveEditsNow();
+            }, 900);
+          } else {
+            await saveEditsNow();
+          }
+        }
+        if (!destroyed && !dirty && !saving && !pendingSave && !conflictStory && !hasEditorFocus() && onIdleClean) {
+          onIdleClean();
         }
       }
     };
@@ -203,6 +259,10 @@ export function renderStoryWorkspace(container, story, callbacks) {
     if (!isCopyEditable || destroyed) return;
     rev += 1;
     dirty = true;
+    if (conflictStory) {
+      setSaveIndicator("Conflict — press Ctrl+S to resolve");
+      return;
+    }
     setSaveIndicator("Unsaved");
     clearSaveTimer();
     saveTimer = setTimeout(() => {
@@ -211,7 +271,8 @@ export function renderStoryWorkspace(container, story, callbacks) {
   }
 
   async function copyCleanCms() {
-    if (dirty || saving) await saveEditsNow();
+    if (dirty || saving) await saveEditsNow({ interactive: true });
+    if (conflictStory) return;
     const text = isCopyEditable
       ? buildCmsTextFromFields(draftHeadline, draftSubhead, draftBody)
       : story.raw_text || "";
@@ -225,8 +286,8 @@ export function renderStoryWorkspace(container, story, callbacks) {
   }
 
   async function togglePublished() {
-    if (dirty || saving) await saveEditsNow();
-    if (dirty) return;
+    if (dirty || saving) await saveEditsNow({ interactive: true });
+    if (dirty || conflictStory) return;
     const nextStatus = story.status === "PUBLISHED" ? "READY" : "PUBLISHED";
     try {
       const updated = await api.patchStory(story.id, {
@@ -251,10 +312,10 @@ export function renderStoryWorkspace(container, story, callbacks) {
   }
 
   async function handleExportClick(e, url) {
-    if (!dirty && !saving && !pendingSave) return;
+    if (!dirty && !saving && !pendingSave && !conflictStory) return;
     e.preventDefault();
-    await saveEditsNow();
-    if (!dirty && !destroyed) {
+    await saveEditsNow({ interactive: true });
+    if (!dirty && !conflictStory && !destroyed) {
       triggerDownload(url);
     }
   }
@@ -778,10 +839,11 @@ export function renderStoryWorkspace(container, story, callbacks) {
 
   return {
     copyCleanCms,
-    saveEditsNow,
-    flush: saveEditsNow,
+    saveEditsNow: () => saveEditsNow({ interactive: true }),
+    flush: () => saveEditsNow({ interactive: false }),
     destroy,
-    isDirty: () => dirty || saving || pendingSave,
+    isDirty: () => dirty || saving || pendingSave || Boolean(conflictStory),
+    hasEditorFocus,
     resizeEditors,
   };
 }

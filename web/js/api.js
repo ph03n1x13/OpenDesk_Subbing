@@ -27,7 +27,10 @@ async function request(url, options = {}) {
       detailMsg = JSON.stringify(data.detail);
     }
     const msg = detailMsg || (typeof data === "string" && data) || `HTTP ${resp.status}`;
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }

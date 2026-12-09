@@ -31,6 +31,7 @@ from .store_schema import (
     _loads_list,
     _row_to_story_dict,
     count_story_flags,
+    import_v1_archive_ledger,
     init_database,
     sql_has_unchecked_flags,
 )
@@ -103,6 +104,11 @@ class DeskStore:
     def _init_db(self) -> None:
         with self._connect() as conn:
             init_database(conn)
+            imported = import_v1_archive_ledger(
+                conn, self.db_path.parent / "archive_ledger.db", now_iso()
+            )
+            if imported > 0:
+                log_event("V1_LEDGER_IMPORTED", f"Imported {imported} seen email(s) from v1 archive_ledger.db")
 
     # ---------------- KV State ----------------
     def kv_get(self, key: str, default: Any = None) -> Any:
@@ -704,7 +710,7 @@ class DeskStore:
 
             rel_rows = conn.execute(
                 """
-                SELECT id, seq_num, status, sender, subject, primary_filename,
+                SELECT id, seq_num, status, revision, sender, subject, primary_filename,
                        detected_language, word_count, raw_text, quarantine_reason,
                        received_at, created_at
                 FROM stories

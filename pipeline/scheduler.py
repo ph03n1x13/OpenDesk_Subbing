@@ -266,6 +266,12 @@ def _apply_batch_results(
     return ok_count, fail_count, deferred
 
 
+def _refresh_queued_slice(store: DeskStore, pr_slice: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Re-read fresh `QUEUED` rows so stories edited, deleted, or promoted mid-cooldown are skipped."""
+    fresh_by_id = {st["id"]: st for st in store.get_queued_stories()}
+    return [fresh_by_id[st["id"]] for st in pr_slice if st["id"] in fresh_by_id]
+
+
 def run_pending_batches_if_triggered(
     *,
     config: dict[str, Any],
@@ -274,7 +280,8 @@ def run_pending_batches_if_triggered(
     force_flush: bool = False,
     transport: httpx.BaseTransport | None = None,
     stop_event: threading.Event | None = None,
-    cooldown_fn: Callable[[float], bool] | None = None,
+    claim_stories_fn: Callable[[list[str]], list[str]] | None = None,
+    release_stories_fn: Callable[[list[str]], None] | None = None,
 ) -> dict[str, Any]:
     if not force_flush:
         rem_sec = _remaining_abort_backoff_seconds(store)
@@ -313,99 +320,113 @@ def run_pending_batches_if_triggered(
     while pending_slices:
         if stop_event is not None and stop_event.is_set():
             break
-        pr_slice = pending_slices.popleft()
+        pr_slice = _refresh_queued_slice(store, pending_slices.popleft())
+        if not pr_slice:
+            continue
         if call_idx > 0 and cooldown_sec > 0:
             log_event(
                 "RPM_COOLDOWN",
                 f"Sleeping {cooldown_sec:.0f}s before next slice ({len(pending_slices) + 1} remaining)",
                 also_print=True,
             )
-            if cooldown_fn is not None:
-                if not cooldown_fn(cooldown_sec):
-                    break
-            elif stop_event is not None:
+            if stop_event is not None:
                 if stop_event.wait(cooldown_sec):
                     break
             else:
                 time.sleep(cooldown_sec)
-        call_idx += 1
-
-        total_words = sum(int(st.get("word_count") or 0) for st in pr_slice)
-        batch_id = f"batch_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-
-        result = run_structured_batch(
-            pr_slice,
-            llm_cfg=llm_cfg,
-            secrets=secrets,
-            transport=transport,
-        )
-        store.record_llm_batch(
-            batch_id=batch_id,
-            provider=result.provider,
-            model=result.model,
-            pr_count=len(pr_slice),
-            input_words=total_words,
-            est_input_tok=result.est_input_tokens,
-            est_output_tok=result.est_output_tokens,
-            http_status=result.http_status,
-            duration_ms=result.duration_ms,
-            success=result.success,
-            error_message=result.error_message,
-        )
-
-        if not result.success:
-            last_error = result.error_message
-            if _is_content_or_parse_failure(result):
-                if len(pr_slice) > 1:
-                    mid = len(pr_slice) // 2
-                    left, right = pr_slice[:mid], pr_slice[mid:]
-                    log_event(
-                        "BATCH_SPLIT",
-                        f"Splitting failed {len(pr_slice)}-PR slice into {len(left)} + {len(right)} ({result.error_message[:140]})",
-                        also_print=True,
-                    )
-                    pending_slices.appendleft(right)
-                    pending_slices.appendleft(left)
-                    continue
-
-                solo_id = pr_slice[0]["id"]
-                retries = store.increment_retry(solo_id)
-                total_failed += 1
-                log_event(
-                    "SOLO_EDIT_FAIL",
-                    f"{solo_id} failed LLM edit (retry {retries}/{MAX_ITEM_RETRIES}): {result.error_message[:160]}",
-                    also_print=True,
-                )
-                if retries >= MAX_ITEM_RETRIES:
-                    q_reason = (
-                        f"Failed LLM edit {MAX_ITEM_RETRIES} times "
-                        f"({result.error_message[:180]}); review raw source."
-                    )
-                    store.mark_needs_check(solo_id, q_reason)
-                    store.log_activity("NEEDS_CHECK", f"{solo_id}: {q_reason}", story_id=solo_id)
+            pr_slice = _refresh_queued_slice(store, pr_slice)
+            if not pr_slice:
                 continue
 
-            delay_sec = _record_abort_backoff(store)
-            store.log_activity("BATCH_ABORT", f"LLM batch failed ({result.error_message}); backoff {delay_sec:.0f}s")
-            log_event("BATCH_ABORT", f"LLM batch failed ({result.error_message}); backoff {delay_sec:.0f}s", also_print=True)
-            total_failed += len(pr_slice)
-            break
+        claimed_ids: list[str] = []
+        if claim_stories_fn is not None:
+            claimed_ids = claim_stories_fn([st["id"] for st in pr_slice])
+            claimed_set = set(claimed_ids)
+            pr_slice = [st for st in pr_slice if st["id"] in claimed_set]
+            if not pr_slice:
+                continue
 
-        _clear_abort_backoff(store)
-        if matched_slot and not slot_recorded:
-            _record_daily_flush_slot(store, matched_slot)
-            slot_recorded = True
+        call_idx += 1
+        try:
+            total_words = sum(int(st.get("word_count") or 0) for st in pr_slice)
+            batch_id = f"batch_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
 
-        ok_cnt, fail_cnt, deferred = _apply_batch_results(result, pr_slice, store)
-        total_edited += ok_cnt
-        total_failed += fail_cnt
-        if deferred:
-            log_event(
-                "BATCH_TRUNC_REQUEUE",
-                f"Re-queuing {len(deferred)} unreached story(s) after MAX_TOKENS partial recovery",
-                also_print=True,
+            result = run_structured_batch(
+                pr_slice,
+                llm_cfg=llm_cfg,
+                secrets=secrets,
+                transport=transport,
             )
-            pending_slices.appendleft(deferred)
+            store.record_llm_batch(
+                batch_id=batch_id,
+                provider=result.provider,
+                model=result.model,
+                pr_count=len(pr_slice),
+                input_words=total_words,
+                est_input_tok=result.est_input_tokens,
+                est_output_tok=result.est_output_tokens,
+                http_status=result.http_status,
+                duration_ms=result.duration_ms,
+                success=result.success,
+                error_message=result.error_message,
+            )
+
+            if not result.success:
+                last_error = result.error_message
+                if _is_content_or_parse_failure(result):
+                    if len(pr_slice) > 1:
+                        mid = len(pr_slice) // 2
+                        left, right = pr_slice[:mid], pr_slice[mid:]
+                        log_event(
+                            "BATCH_SPLIT",
+                            f"Splitting failed {len(pr_slice)}-PR slice into {len(left)} + {len(right)} ({result.error_message[:140]})",
+                            also_print=True,
+                        )
+                        pending_slices.appendleft(right)
+                        pending_slices.appendleft(left)
+                        continue
+
+                    solo_id = pr_slice[0]["id"]
+                    retries = store.increment_retry(solo_id)
+                    total_failed += 1
+                    log_event(
+                        "SOLO_EDIT_FAIL",
+                        f"{solo_id} failed LLM edit (retry {retries}/{MAX_ITEM_RETRIES}): {result.error_message[:160]}",
+                        also_print=True,
+                    )
+                    if retries >= MAX_ITEM_RETRIES:
+                        q_reason = (
+                            f"Failed LLM edit {MAX_ITEM_RETRIES} times "
+                            f"({result.error_message[:180]}); review raw source."
+                        )
+                        store.mark_needs_check(solo_id, q_reason)
+                        store.log_activity("NEEDS_CHECK", f"{solo_id}: {q_reason}", story_id=solo_id)
+                    continue
+
+                delay_sec = _record_abort_backoff(store)
+                store.log_activity("BATCH_ABORT", f"LLM batch failed ({result.error_message}); backoff {delay_sec:.0f}s")
+                log_event("BATCH_ABORT", f"LLM batch failed ({result.error_message}); backoff {delay_sec:.0f}s", also_print=True)
+                total_failed += len(pr_slice)
+                break
+
+            _clear_abort_backoff(store)
+            if matched_slot and not slot_recorded:
+                _record_daily_flush_slot(store, matched_slot)
+                slot_recorded = True
+
+            ok_cnt, fail_cnt, deferred = _apply_batch_results(result, pr_slice, store)
+            total_edited += ok_cnt
+            total_failed += fail_cnt
+            if deferred:
+                log_event(
+                    "BATCH_TRUNC_REQUEUE",
+                    f"Re-queuing {len(deferred)} unreached story(s) after MAX_TOKENS partial recovery",
+                    also_print=True,
+                )
+                pending_slices.appendleft(deferred)
+        finally:
+            if release_stories_fn is not None and claimed_ids:
+                release_stories_fn(claimed_ids)
 
     return {
         "triggered": True,
@@ -507,7 +528,8 @@ def run_cycle(
     force_flush: bool = False,
     transport: httpx.BaseTransport | None = None,
     stop_event: threading.Event | None = None,
-    cooldown_fn: Callable[[float], bool] | None = None,
+    claim_stories_fn: Callable[[list[str]], list[str]] | None = None,
+    release_stories_fn: Callable[[list[str]], None] | None = None,
 ) -> dict[str, Any]:
     """Run one complete intake + conditional batch cycle."""
     fetched = 0
@@ -520,6 +542,7 @@ def run_cycle(
         force_flush=force_flush,
         transport=transport,
         stop_event=stop_event,
-        cooldown_fn=cooldown_fn,
+        claim_stories_fn=claim_stories_fn,
+        release_stories_fn=release_stories_fn,
     )
     return {"fetched": fetched, **batch_res}

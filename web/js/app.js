@@ -16,6 +16,7 @@ const state = {
   inSettings: false,
   lastSettingsTab: "appearance",
   storyController: null,
+  pendingSelectedRefresh: false,
 };
 
 const dom = {
@@ -317,6 +318,7 @@ async function selectStory(storyId, { scrollSelected = false } = {}) {
 
   const mySeq = ++selectSeq;
   state.selectedId = storyId;
+  state.pendingSelectedRefresh = false;
   renderStoryList({ scrollSelected });
   try {
     const detail = await api.getStory(storyId);
@@ -386,7 +388,13 @@ function mountStoryDetail(detail) {
       }
       await selectStory(targetId, { scrollSelected: true });
     },
-    onToast: showToast,
+      onToast: showToast,
+    onIdleClean: () => {
+      if (state.pendingSelectedRefresh && state.selectedId && !state.inSettings) {
+        state.pendingSelectedRefresh = false;
+        selectStory(state.selectedId);
+      }
+    },
     onOpenLightbox: ({ url, caption }) => {
       dom.lightboxImg.src = url;
       dom.lightboxCaption.textContent = caption;
@@ -752,13 +760,17 @@ function startPolling() {
             const copyOrStatusChanged =
               updatedRow.status !== prevDetail.status ||
               (updatedRow.revision && prevDetail.revision && updatedRow.revision !== prevDetail.revision);
-            const editorDirty = Boolean(state.storyController && state.storyController.isDirty());
+            const editorBusy = Boolean(
+              state.storyController &&
+                (state.storyController.isDirty() || state.storyController.hasEditorFocus())
+            );
 
-            if (metaChanged && !copyOrStatusChanged) {
-              if (editorDirty && state.storyController) await state.storyController.flush();
-              await selectStory(state.selectedId);
-            } else if ((metaChanged || copyOrStatusChanged) && !editorDirty) {
-              await selectStory(state.selectedId);
+            if (metaChanged || copyOrStatusChanged) {
+              if (editorBusy) {
+                state.pendingSelectedRefresh = true;
+              } else {
+                await selectStory(state.selectedId);
+              }
             }
           }
         }

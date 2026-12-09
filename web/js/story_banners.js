@@ -98,7 +98,10 @@ export function buildStoryBanners({
         textContent: "Promote to Queue",
         onClick: async () => {
           try {
-            await api.patchStory(rel.id, { status: "QUEUED" });
+            await api.patchStory(rel.id, {
+              status: "QUEUED",
+              ...(rel.revision ? { expected_revision: rel.revision } : {}),
+            });
             onToast(`Promoted ${rel.id} to edit queue.`);
             onRefreshAll();
           } catch (err) {
