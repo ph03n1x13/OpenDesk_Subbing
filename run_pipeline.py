@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
 """
-run_pipeline.py — Single Entry Point for OpenDesk_Subbing
-====================================================
-One clean command-line script for setup, scheduled cron runs, continuous daemon
-operation, manual batch flushing, and health/queue inspection.
-
-Quick Commands:
-  python3 run_pipeline.py --setup          # 1-step bootstrap (.venv + deps + config templates)
-  python3 run_pipeline.py --doctor         # Check dependencies, LibreOffice, .env & config.json
-  python3 run_pipeline.py --once           # Single atomic cycle (ideal for cron / Task Scheduler)
-  python3 run_pipeline.py --daemon         # Continuous background loop (polls every N seconds)
-  python3 run_pipeline.py --flush-now      # Fetch mail + immediately edit ALL waiting PRs
-  python3 run_pipeline.py --status         # Show live queue, packaged count & Free-Tier API usage
-  python3 run_pipeline.py --install-cron   # Install 3-minute user cron / Task Scheduler job
-  python3 run_pipeline.py --uninstall-cron # Remove scheduled job
+run_pipeline.py — OpenDesk_Subbing v2 Single-Command Launcher & CLI
+===================================================================
+Usage:
+  python3 run_pipeline.py                  # Launch local Web Desk (http://127.0.0.1:8765)
+  python3 run_pipeline.py --lan            # Share on newsroom LAN (0.0.0.0 + shared Desk PIN)
+  python3 run_pipeline.py --once           # Run 1 headless IMAP fetch + conditional batch cycle
+  python3 run_pipeline.py --flush-now      # Fetch + immediately edit ALL queued PRs
+  python3 run_pipeline.py --status         # Print queue & Free-Tier usage summary
+  python3 run_pipeline.py --doctor         # Verify Python packages, LibreOffice, .env & config
+  python3 run_pipeline.py --setup          # Create .venv, install deps, bootstrap .env & config.json
 """
 
 from __future__ import annotations
@@ -22,515 +18,280 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
+import webbrowser
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 VENV_DIR = PROJECT_ROOT / ".venv"
-CRON_MARKER = "# OPENDESK_SUBBING_AUTO_SCHEDULE"
 
 
-# ---------------------------------------------------------------------------
-# 1. ZERO-FRICTION `.venv` BOOTSTRAP & AUTO-REEXEC
-# ---------------------------------------------------------------------------
+def _console(message: str, *, err: bool = False) -> None:
+    """Print strictly ASCII-safe text so Windows cp1252 consoles never crash."""
+    safe = message.encode("ascii", errors="replace").decode("ascii")
+    print(safe, file=sys.stderr if err else sys.stdout, flush=True)
+
+
 def _venv_python_path() -> Path:
-    """Return platform-specific Python interpreter path inside `.venv`."""
     if os.name == "nt":
         return VENV_DIR / "Scripts" / "python.exe"
     return VENV_DIR / "bin" / "python"
 
 
 def _has_required_packages() -> bool:
-    """Check whether `python-docx` and `pymupdf` are importable in the active interpreter."""
     try:
         import docx  # noqa: F401
-        try:
-            import pymupdf  # noqa: F401
-        except ImportError:
-            import fitz  # noqa: F401
+        import fastapi  # noqa: F401
+        import filelock  # noqa: F401
+        import httpx  # noqa: F401
+        import pymupdf  # noqa: F401
+        import uvicorn  # noqa: F401
+
         return True
     except ImportError:
         return False
 
 
 def ensure_venv_for_runtime() -> None:
-    """
-    If `python-docx` or `pymupdf` is missing from the system Python interpreter,
-    automatically re-execute inside `.venv` if `.venv` exists.
-    """
+    """Prefer `.venv` whenever present; otherwise verify required packages in active Python."""
+    venv_py = _venv_python_path()
+    if (
+        venv_py.is_file()
+        and Path(sys.prefix).resolve() != VENV_DIR.resolve()
+        and os.environ.get("OPENDESK_VENV_REEXEC") != "1"
+    ):
+        env = {**os.environ, "OPENDESK_VENV_REEXEC": "1"}
+        res = subprocess.run([str(venv_py), *sys.argv], env=env, check=False)
+        sys.exit(res.returncode)
     if _has_required_packages():
         return
-
-    vpy = _venv_python_path()
-    if vpy.exists() and Path(sys.prefix).resolve() != VENV_DIR.resolve():
-        res = subprocess.run([str(vpy), *sys.argv], check=False)
-        sys.exit(res.returncode)
-
-    print(
-        "DEPENDENCY_MISSING: `python-docx` or `pymupdf` is not installed yet.\n"
-        "Run 1-step setup first:\n"
-        f"  {'python' if os.name == 'nt' else 'python3'} run_pipeline.py --setup"
+    _console(
+        "ERROR: Missing required packages. Run `python3 run_pipeline.py --setup` first.",
+        err=True,
     )
-    sys.exit(2)
+    sys.exit(1)
 
 
 def run_first_time_setup() -> int:
-    """
-    1-step bootstrap using ONLY Python's standard library:
-    1. Creates `.venv` if missing and installs `requirements.txt`.
-    2. Copies `.env.example` -> `.env` and `config.example.json` -> `config.json`
-       (never overwrites existing user files!).
-    3. Invokes `--doctor` inside `.venv` to create workspace folders, initialize
-       `state/archive_ledger.db`, and verify LibreOffice + configuration.
-    """
-    print("=== OpenDesk_Subbing: 1-Step Project Setup ===", flush=True)
-
-    vpy = _venv_python_path()
-    if not vpy.exists():
-        print("[1/4] Creating local virtual environment (.venv)...", flush=True)
+    """Create `.venv`, install `requirements.txt`, and bootstrap `.env` + `config.json`."""
+    _console("=== OpenDesk_Subbing v2 Setup ===")
+    venv_py = _venv_python_path()
+    if not venv_py.is_file():
+        _console(f"Creating virtual environment in {VENV_DIR} ...")
         subprocess.run([sys.executable, "-m", "venv", str(VENV_DIR)], check=True)
-    else:
-        print("[1/4] Local virtual environment (.venv) already exists.", flush=True)
 
     req_file = PROJECT_ROOT / "requirements.txt"
-    print("[2/4] Installing Python dependencies (python-docx, pymupdf)...", flush=True)
-    subprocess.run(
-        [str(vpy), "-m", "pip", "install", "--upgrade", "pip", "-q"],
-        check=False,
-    )
-    subprocess.run(
-        [str(vpy), "-m", "pip", "install", "-r", str(req_file)],
-        check=True,
-    )
+    _console("Installing Python dependencies ...")
+    subprocess.run([str(venv_py), "-m", "pip", "install", "-r", str(req_file)], check=True)
 
-    print("[3/4] Preparing local configuration files (.env & config.json)...", flush=True)
-    env_target = PROJECT_ROOT / ".env"
+    env_file = PROJECT_ROOT / ".env"
     env_example = PROJECT_ROOT / ".env.example"
-    if not env_target.exists() and env_example.exists():
-        shutil.copy2(str(env_example), str(env_target))
-        print("      Created `.env` from `.env.example` (gitignored).", flush=True)
-    else:
-        print("      Kept existing `.env` untouched.", flush=True)
+    if not env_file.is_file() and env_example.is_file():
+        shutil.copy2(str(env_example), str(env_file))
+        if os.name != "nt":
+            os.chmod(env_file, 0o600)
+        _console("Created .env from .env.example (fill in IMAP & Gemini/OpenRouter keys).")
 
-    cfg_target = PROJECT_ROOT / "config.json"
+    cfg_file = PROJECT_ROOT / "config.json"
     cfg_example = PROJECT_ROOT / "config.example.json"
-    if not cfg_target.exists() and cfg_example.exists():
-        shutil.copy2(str(cfg_example), str(cfg_target))
-        print("      Created `config.json` from `config.example.json` (gitignored).", flush=True)
-    else:
-        print("      Kept existing `config.json` untouched.", flush=True)
+    if not cfg_file.is_file() and cfg_example.is_file():
+        shutil.copy2(str(cfg_example), str(cfg_file))
+        if os.name != "nt":
+            os.chmod(cfg_file, 0o600)
+        _console("Created config.json from config.example.json.")
 
-    # Harden file permissions (0600 owner read/write ONLY) on secrets & private sender lists
-    if os.name != "nt":
-        for priv_file in (env_target, cfg_target):
-            if priv_file.is_file():
-                try:
-                    priv_file.chmod(0o600)
-                except OSError:
-                    pass
-
-    print("[4/4] Initializing workspace & running environment diagnostics (--doctor)...", flush=True)
-    res = subprocess.run([str(vpy), str(Path(__file__).resolve()), "--doctor"], check=False)
-    print("\nSetup complete! Next steps:", flush=True)
-    print("  1. Fill in IMAP credentials & GEMINI_API_KEY (or OPENROUTER_API_KEY) in `.env`", flush=True)
-    print("  2. Put your real whitelisted sender email addresses in `config.json` (`allowed_senders`)", flush=True)
-    print("  3. Test one cycle with: python3 run_pipeline.py --once", flush=True)
-    return res.returncode
-
-
-# ---------------------------------------------------------------------------
-# 2. OS SCHEDULER INSTALL / UNINSTALL HELPERS (CRON & WINDOWS SCHTASKS)
-# ---------------------------------------------------------------------------
-def install_os_schedule(interval_minutes: int = 3) -> int:
-    """Install a recurring `--once` schedule in user crontab (POSIX) or Task Scheduler (Windows)."""
-    vpy = _venv_python_path()
-    py_exec = str(vpy) if vpy.exists() else sys.executable
-    script_path = str(Path(__file__).resolve())
-    interval = max(1, min(59, interval_minutes))
-
-    if os.name == "nt":
-        task_name = "OpenDesk_Subbing_Pipeline"
-        cmd = [
-            "schtasks",
-            "/Create",
-            "/SC", "MINUTE",
-            "/MO", str(interval),
-            "/TN", task_name,
-            "/TR", f'"{py_exec}" "{script_path}" --once',
-            "/F",
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode == 0:
-            print(f"Installed Windows Scheduled Task '{task_name}' (every {interval} min).")
-            return 0
-        print(f"Failed installing Scheduled Task: {res.stderr.strip() or res.stdout.strip()}")
-        return 1
-
-    # POSIX (`crontab`)
-    if shutil.which("crontab") is None:
-        print("`crontab` utility not found on this machine. Use `--daemon` or systemd timer instead.")
-        return 1
-
-    existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
-    lines = [
-        ln for ln in (existing.stdout.splitlines() if existing.returncode == 0 else [])
-        if CRON_MARKER not in ln
-    ]
-    cron_line = (
-        f'*/{interval} * * * * cd "{PROJECT_ROOT}" && "{py_exec}" "{script_path}" --once '
-        f'>> "{PROJECT_ROOT / "logs" / "cron.log"}" 2>&1 {CRON_MARKER}'
-    )
-    lines.append(cron_line)
-    new_crontab = "\n".join(lines).strip() + "\n"
-
-    proc = subprocess.run(
-        ["crontab", "-"], input=new_crontab, capture_output=True, text=True, check=False
-    )
-    if proc.returncode == 0:
-        print(f"Installed crontab schedule (runs `--once` every {interval} minutes):")
-        print(f"  {cron_line}")
-        return 0
-    print(f"Failed updating crontab: {proc.stderr.strip()}")
-    return 1
-
-
-def uninstall_os_schedule() -> int:
-    """Remove the OpenDesk_Subbing recurring schedule from crontab or Windows Task Scheduler."""
-    if os.name == "nt":
-        task_name = "OpenDesk_Subbing_Pipeline"
-        res = subprocess.run(
-            ["schtasks", "/Delete", "/TN", task_name, "/F"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0:
-            print(f"Removed Windows Scheduled Task '{task_name}'.")
-            return 0
-        print(f"No Scheduled Task '{task_name}' found (or error: {res.stderr.strip()}).")
-        return 0
-
-    if shutil.which("crontab") is None:
-        print("`crontab` utility not found.")
-        return 0
-
-    existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True, check=False)
-    if existing.returncode != 0:
-        print("No active user crontab found.")
-        return 0
-
-    kept = [ln for ln in existing.stdout.splitlines() if CRON_MARKER not in ln]
-    new_crontab = ("\n".join(kept).strip() + "\n") if kept else ""
-    subprocess.run(["crontab", "-"], input=new_crontab, text=True, check=False)
-    print("Removed OpenDesk_Subbing schedule from user crontab.")
+    _console("Setup complete. Run `python3 run_pipeline.py` to open the Web Desk.")
     return 0
 
 
-# ---------------------------------------------------------------------------
-# 3. RUNTIME DIAGNOSTICS, STATUS & PIPELINE EXECUTION
-# ---------------------------------------------------------------------------
-def _mask_email(addr: str) -> str:
-    """Mask email local-part for screen-share / diagnostic log privacy (e.g. `pr***@domain.com`)."""
-    if "@" not in addr:
-        return "***"
-    local, domain = addr.split("@", 1)
-    prefix = local[:2] if len(local) >= 2 else local[:1]
-    return f"{prefix}***@{domain}"
-
-
 def run_doctor() -> int:
-    """Verify workspace folders, SQLite ledger, LibreOffice, `.env`, and `config.json`."""
-    from pipeline.config_loader import ConfigManager, load_secrets
-    from pipeline.converter_extractor import find_libreoffice
-    from pipeline.ledger import ArchiveLedger
+    from pipeline.config import ConfigManager, load_secrets, mask_email
+    from pipeline.extractor import find_libreoffice
+    from pipeline.store import DeskStore
     from pipeline.utils import (
-        ensure_workspace_Skeleton,
+        ensure_runtime_dirs,
         get_paths,
         is_file_group_or_world_accessible,
     )
 
-    ensure_workspace_Skeleton()
+    ensure_runtime_dirs()
     paths = get_paths()
-    _ = ArchiveLedger()  # Ensures `state/archive_ledger.db` tables exist
+    _ = DeskStore()
     cfg_mgr = ConfigManager()
     cfg = cfg_mgr.get_config(strict=True)
     secrets = load_secrets()
     soffice = find_libreoffice(cfg["intake_and_conversion"].get("libreoffice_custom_path", ""))
 
-    print("=== OpenDesk_Subbing Environment Diagnostics ===")
-    print(f"  Python Interpreter : {sys.executable} ({sys.version.split()[0]})")
-    print("  Python Packages    : OK (`python-docx` + `pymupdf` available)")
-    print(
-        f"  LibreOffice (.doc) : {'OK (' + soffice + ')' if soffice else 'MISSING (install LibreOffice for legacy .doc/.rtf support)'}"
+    _console("=== OpenDesk_Subbing v2 Diagnostics ===")
+    _console(f"  Python Interpreter : {sys.executable} ({sys.version.split()[0]})")
+    _console("  Python Packages    : OK (fastapi, uvicorn, httpx, filelock, python-docx, pymupdf)")
+    _console(
+        f"  LibreOffice (.doc) : {'OK (' + soffice + ')' if soffice else 'MISSING (optional; needed for legacy .doc/.rtf)'}"
     )
 
-    env_perm_warn = (
-        " [WARNING: group/world accessible! Run: chmod 600 .env]"
+    env_perm = (
+        " [WARNING: chmod 600 .env]"
         if is_file_group_or_world_accessible(paths.env_file)
         else " (permissions OK)"
     )
-    print(f"  .env File          : {'Present' + env_perm_warn if paths.env_file.is_file() else 'Missing (run --setup)'}")
-    print(
-        f"  IMAP Credentials   : {'Configured (' + _mask_email(secrets.email_address) + ')' if secrets.has_valid_imap() else 'NOT SET (still placeholder values in .env)'}"
+    _console(f"  .env File          : {'Present' + env_perm if paths.env_file.is_file() else 'Missing (configure in UI Settings or --setup)'}")
+    _console(
+        f"  IMAP Credentials   : {'Configured (' + mask_email(secrets.email_address) + ')' if secrets.has_valid_imap() else 'NOT SET'}"
     )
-
-    llm_providers = []
-    if secrets.gemini_api_key:
-        llm_providers.append("Gemini")
-    if secrets.openrouter_api_key:
-        llm_providers.append("OpenRouter")
-    print(
-        f"  Free-Tier LLM Keys : {', '.join(llm_providers) if llm_providers else 'NOT SET (add GEMINI_API_KEY or OPENROUTER_API_KEY in .env)'}"
-    )
-
-    cfg_perm_warn = (
-        " [WARNING: group/world accessible! Run: chmod 600 config.json]"
-        if is_file_group_or_world_accessible(paths.config_file)
-        else ""
-    )
-    allowed = cfg["filtering"]["allowed_senders"]
+    providers = [p for p, ok in (("Gemini", bool(secrets.gemini_api_key)), ("OpenRouter", bool(secrets.openrouter_api_key))) if ok]
+    _console(f"  LLM API Keys       : {', '.join(providers) if providers else 'NOT SET'}")
+    _console(f"  Config Source      : {cfg_mgr.describe_source()}")
+    _console(f"  Whitelisted Senders: {len(cfg['filtering']['allowed_senders'])}")
     bt = cfg["batch_trigger"]
-    print(f"  Config Source      : {cfg_mgr.describe_source()}{cfg_perm_warn}")
-    print(
-        f"  Whitelisted Senders: {len(allowed)} configured"
-        + (" (WARNING: add real sender addresses in config.json!)" if not allowed else "")
-    )
-    print(
-        f"  Batch Trigger      : X = {bt['batch_trigger_count']} PRs OR {bt['max_wait_minutes']:g}m timeout "
+    _console(
+        f"  Batch Trigger      : {bt['batch_trigger_count']} PRs OR {bt['max_wait_minutes']:g}m timeout "
         f"(daily flushes: {', '.join(bt['daily_flush_times']) or 'none'})"
     )
     return 0
 
 
 def print_status() -> int:
-    """Display live queue & Free-Tier usage summary."""
-    from pipeline.config_loader import ConfigManager
-    from pipeline.ledger import ArchiveLedger
-    from pipeline.utils import ensure_workspace_Skeleton
+    from pipeline.config import ConfigManager
+    from pipeline.store import DeskStore
+    from pipeline.utils import ensure_runtime_dirs
 
-    ensure_workspace_Skeleton()
+    ensure_runtime_dirs()
     cfg_mgr = ConfigManager()
     cfg = cfg_mgr.get_config(strict=True)
-    summary = ArchiveLedger().get_status_summary()
+    summary = DeskStore().get_status_summary()
     bt = cfg["batch_trigger"]
 
-    print(f"=== OpenDesk_Subbing Status ({summary['date']}) ===")
-    print(f"  Active Config File      : {cfg_mgr.describe_source()}")
-    print(
-        f"  Waiting in unedited/    : {summary['waiting_in_unedited']} / {bt['batch_trigger_count']} PR(s) "
-        f"({summary['waiting_words']} words)"
-    )
-    print(
-        f"  Oldest PR Wait Time     : {summary['oldest_wait_minutes']}m / {bt['max_wait_minutes']:g}m timeout"
-    )
-    print(f"  Packaged Today          : {summary['packaged_today']} story folder(s) (Total: {summary['packaged_total']})")
-    print(f"  Duplicates Skipped Today: {summary['duplicates_skipped_today']} (0 LLM tokens spent)")
-    print(f"  Routed to needs_check/  : {summary['needs_check_today']} item(s) today")
-    print(
-        f"  Free-Tier API Today     : {summary['api_calls_today']} request(s) | "
+    _console(f"=== OpenDesk_Subbing Status ({summary['date']}) ===")
+    _console(f"  Config Source      : {cfg_mgr.describe_source()}")
+    _console(f"  Queued for Edit    : {summary['queued_count']} / {bt['batch_trigger_count']} PR(s) ({summary['queued_words']} words)")
+    _console(f"  Oldest Queue Wait  : {summary['oldest_wait_minutes']}m / {bt['max_wait_minutes']:g}m")
+    _console(f"  Ready in Inbox     : {summary['ready_count']} (Edited today: {summary['ready_today']})")
+    _console(f"  Published          : {summary['published_count']}")
+    _console(f"  Needs Check        : {summary['needs_check_count']} (Today: {summary['needs_check_today']})")
+    _console(f"  Duplicates Skipped : {summary['duplicates_skipped_today']} today (0 tokens)")
+    _console(
+        f"  LLM Usage Today    : {summary['api_calls_today']} call(s) | "
         f"~{summary['est_input_tokens_today']:,} in / ~{summary['est_output_tokens_today']:,} out tokens"
     )
     return 0
 
 
-def execute_single_cycle(
-    *,
-    skip_fetch: bool = False,
-    force_flush: bool = False,
-    cfg_mgr: object | None = None,
-    strict_config: bool = True,
-) -> int:
-    """
-    Core atomic pipeline cycle (safe for both `cron` `--once` and `--daemon`):
-    1. Acquires `state/pipeline.lock` (exits cleanly with 0 if another cycle is active).
-    2. Validates/reloads `config.json` & `.env` (`strict=True` fails closed on startup).
-    3. Polls IMAP mailbox (unless `skip_fetch=True`).
-    4. Checks batch trigger (`X` PRs, `Y` min timeout, daily flush, or `force_flush`)
-       and runs single-shot Free-Tier editing + story-folder packaging if triggered.
-    """
-    from pipeline.batch_scheduler import run_pending_batches_if_triggered
-    from pipeline.config_loader import ConfigManager, load_secrets
-    from pipeline.ledger import ArchiveLedger
-    from pipeline.mail_intake import poll_mailbox
-    from pipeline.utils import ProcessLock, ensure_workspace_Skeleton, log_event
+def execute_single_cycle(*, skip_fetch: bool = False, force_flush: bool = False) -> int:
+    from pipeline.config import ConfigManager, load_secrets
+    from pipeline.scheduler import run_cycle
+    from pipeline.store import DeskStore
+    from pipeline.utils import ProcessLock, ensure_runtime_dirs, log_event
 
-    ensure_workspace_Skeleton()
-    manager = cfg_mgr if isinstance(cfg_mgr, ConfigManager) else ConfigManager()
-    # Fail closed before acquiring lock if config is broken on a strict CLI run
-    cfg = manager.get_config(strict=strict_config)
+    ensure_runtime_dirs()
+    cfg = ConfigManager().get_config(strict=True)
 
     with ProcessLock() as acquired:
         if not acquired:
-            log_event("LOCK_BUSY", "Another OpenDesk_Subbing instance is currently running; skipping tick.", also_print=True)
+            log_event("LOCK_BUSY", "Another OpenDesk instance is running; skipping tick.", also_print=True)
             return 0
-
         secrets = load_secrets()
-        ledger = ArchiveLedger()
-
-        if not skip_fetch:
-            poll_mailbox(config=cfg, secrets=secrets, ledger=ledger)
-
-        run_pending_batches_if_triggered(
+        store = DeskStore()
+        res = run_cycle(
             config=cfg,
             secrets=secrets,
-            ledger=ledger,
+            store=store,
+            skip_fetch=skip_fetch,
             force_flush=force_flush,
         )
+    return 1 if (force_flush and int(res.get("failed", 0)) > 0) else 0
+
+
+def _detect_lan_ip() -> str | None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    return None
+
+
+def run_web_server(*, lan: bool = False, port: int = 8765, skip_fetch: bool = False, no_open: bool = False) -> int:
+    import uvicorn
+    from pipeline.web import create_app
+
+    host = "0.0.0.0" if lan else "127.0.0.1"
+    app = create_app(lan_mode=lan, enable_poller=True, skip_fetch=skip_fetch)
+    url = f"http://127.0.0.1:{port}"
+
+    _console(f"OpenDesk Subbing Web Desk running at {url}")
+    if app.state.boot_config_error:
+        _console(f"WARNING: config.json error ({app.state.boot_config_error}) - fix in UI Settings.")
+    if lan:
+        lan_ip = _detect_lan_ip()
+        lan_url = f"http://{lan_ip}:{port}" if lan_ip else f"http://<your-lan-ip>:{port}"
+        pin = app.state.active_pin
+        source_note = "(auto-generated for this session; set DESK_PIN in .env to persist)" if app.state.pin_autogenerated else "(loaded from DESK_PIN in .env)"
+        _console(f"LAN mode enabled: {lan_url} (listening on 0.0.0.0:{port}). Shared Desk PIN: {pin} {source_note}")
+
+    if not no_open and not lan:
+        def _open_browser() -> None:
+            time.sleep(0.8)
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
+        threading.Thread(target=_open_browser, daemon=True).start()
+
+    uvicorn.run(app, host=host, port=port, log_level="warning")
     return 0
 
 
-def run_daemon_loop(*, skip_fetch: bool = False) -> int:
-    """Continuous background polling loop (`--daemon`) with fail-closed startup + safe hot-reload."""
-    from pipeline.config_loader import ConfigManager
-    from pipeline.utils import ensure_workspace_Skeleton, log_event
-
-    ensure_workspace_Skeleton()
-    cfg_mgr = ConfigManager()
-    # Validate strictly on initial boot so broken config never starts silently
-    _ = cfg_mgr.get_config(strict=True)
-    log_event("DAEMON_START", "OpenDesk_Subbing continuous daemon started (Ctrl+C to stop)", also_print=True)
-
-    first_tick = True
-    try:
-        while True:
-            try:
-                execute_single_cycle(
-                    skip_fetch=skip_fetch,
-                    force_flush=False,
-                    cfg_mgr=cfg_mgr,
-                    strict_config=first_tick,
-                )
-                first_tick = False
-            except Exception as exc:
-                log_event("CYCLE_ERROR", f"Unhandled error in daemon cycle: {exc!r}", also_print=True)
-
-            interval = max(
-                15,
-                int(cfg_mgr.get_config(strict=False)["mailbox"]["poll_interval_seconds"]),
-            )
-            time.sleep(interval)
-    except KeyboardInterrupt:
-        log_event("DAEMON_STOP", "OpenDesk_Subbing daemon stopped by user", also_print=True)
-        return 0
-
-
-# ---------------------------------------------------------------------------
-# 4. CLI ARGUMENT PARSER
-# ---------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="OpenDesk_Subbing: Automated Press Release Collection, Deduplication & Free-Tier Editing Pipeline."
+        description="OpenDesk_Subbing v2: Automated Press Release Intake, Dedup & Local Web Subbing Desk."
     )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--setup",
-        action="store_true",
-        help="1-step bootstrap: create .venv, install requirements, and create .env & config.json templates.",
-    )
-    mode.add_argument(
-        "--doctor",
-        action="store_true",
-        help="Verify dependencies, LibreOffice, .env secrets, and config.json rules.",
-    )
-    mode.add_argument(
-        "--once",
-        action="store_true",
-        help="Run a single fetch + conditional batch cycle and exit (recommended for cron / Task Scheduler).",
-    )
-    mode.add_argument(
-        "--daemon",
-        action="store_true",
-        help="Run continuously in a loop every `poll_interval_seconds`.",
-    )
-    mode.add_argument(
-        "--flush-now",
-        action="store_true",
-        help="Fetch mail and immediately edit ALL queued PRs in workspace/unedited/ (ignores X=5 and wait timer).",
-    )
-    mode.add_argument(
-        "--status",
-        action="store_true",
-        help="Print current queue count, packaged count, and today's Free-Tier API usage.",
-    )
-    mode.add_argument(
-        "--install-cron",
-        action="store_true",
-        help="Install an automatic `--once` schedule in user crontab (Linux/macOS) or Task Scheduler (Windows).",
-    )
-    mode.add_argument(
-        "--uninstall-cron",
-        action="store_true",
-        help="Remove the automatic schedule installed by --install-cron.",
-    )
-    mode.add_argument(
-        "--stage-manual",
-        action="store_true",
-        help="Internal hook for manual OpenCode `/edit-prs`: stage next batch into state/.staging/batch_in.txt.",
-    )
-    mode.add_argument(
-        "--commit-manual",
-        action="store_true",
-        help="Internal hook for manual OpenCode `/edit-prs`: package state/.staging/batch_out.txt.",
-    )
+    mode.add_argument("--serve", action="store_true", help="Launch the local Web Desk UI (default).")
+    mode.add_argument("--once", action="store_true", help="Run one headless fetch + batch cycle and exit.")
+    mode.add_argument("--flush-now", action="store_true", help="Fetch mail and immediately edit all queued PRs.")
+    mode.add_argument("--status", action="store_true", help="Print queue and Free-Tier API usage summary.")
+    mode.add_argument("--doctor", action="store_true", help="Verify environment, LibreOffice, .env, and config.json.")
+    mode.add_argument("--setup", action="store_true", help="Create .venv, install dependencies, and bootstrap templates.")
 
-    parser.add_argument(
-        "--no-fetch",
-        action="store_true",
-        help="Skip IMAP polling (process local workspace/unedited/ queue only).",
-    )
-    parser.add_argument(
-        "--cron-minutes",
-        type=int,
-        default=3,
-        help="Polling interval in minutes when used with --install-cron (default: 3).",
-    )
+    parser.add_argument("--lan", action="store_true", help="Bind 0.0.0.0 and require a shared Desk PIN (with --serve).")
+    parser.add_argument("--port", type=int, default=8765, help="Port for the Web Desk server (default: 8765).")
+    parser.add_argument("--no-open", action="store_true", help="Do not auto-open the browser on startup.")
+    parser.add_argument("--no-fetch", action="store_true", help="Skip IMAP polling (manual/local queue only).")
     return parser
 
 
 def main() -> int:
-    parser = build_parser()
-    args = parser.parse_args()
-
-    # `--setup` and `--install-cron`/`--uninstall-cron` need only Python stdlib
+    args = build_parser().parse_args()
     if args.setup:
         return run_first_time_setup()
-    if args.install_cron:
-        return install_os_schedule(args.cron_minutes)
-    if args.uninstall_cron:
-        return uninstall_os_schedule()
 
-    # Ensure `.venv` dependencies (`python-docx` + `pymupdf`) are active for all runtime commands
     ensure_venv_for_runtime()
-    from pipeline.config_loader import ConfigError
+    from pipeline.config import ConfigError
 
     try:
         if args.doctor:
             return run_doctor()
         if args.status:
             return print_status()
-        if args.stage_manual:
-            from pipeline.batch_scheduler import stage_next_slice_for_manual_agent
-            from pipeline.config_loader import ConfigManager
-            from pipeline.ledger import ArchiveLedger
-
-            return stage_next_slice_for_manual_agent(
-                ConfigManager().get_config(strict=True), ArchiveLedger()
-            )
-        if args.commit_manual:
-            from pipeline.batch_scheduler import commit_staged_slice_from_manual_agent
-            from pipeline.ledger import ArchiveLedger
-
-            return commit_staged_slice_from_manual_agent(ArchiveLedger())
-        if args.daemon:
-            return run_daemon_loop(skip_fetch=args.no_fetch)
+        if args.once:
+            return execute_single_cycle(skip_fetch=args.no_fetch, force_flush=False)
         if args.flush_now:
             return execute_single_cycle(skip_fetch=args.no_fetch, force_flush=True)
-
-        # Default / `--once`: execute one clean atomic cycle
-        return execute_single_cycle(skip_fetch=args.no_fetch, force_flush=False)
+        return run_web_server(
+            lan=args.lan,
+            port=args.port,
+            skip_fetch=args.no_fetch,
+            no_open=args.no_open,
+        )
     except ConfigError as cerr:
-        print(f"CONFIG_ERROR: {cerr}", file=sys.stderr, flush=True)
+        _console(f"CONFIG_ERROR: {cerr}", err=True)
         return 2
 
 

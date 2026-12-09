@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>OpenDesk — Newsroom Subbing Desk</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2032%2032%22%3E%3Crect%20x=%221%22%20y=%221%22%20width=%2230%22%20height=%2230%22%20rx=%227%22%20fill=%22%23111111%22%20stroke=%22%23333333%22%20stroke-width=%221%22/%3E%3Cpath%20d=%22M17.5%207.5H9.5a2%202%200%200%200-2%202v13a2%202%200%200%200%202%202H17a7.5%207.5%200%200%200%207.5-7.5v-2a7.5%207.5%200%200%200-2.4-5.5%22%20fill=%22none%22%20stroke=%22%23FAFAFA%22%20stroke-width=%222.6%22%20stroke-linecap=%22round%22%20stroke-linejoin=%22round%22/%3E%3Cpath%20d=%22M11.5%2014h8%22%20fill=%22none%22%20stroke=%22%23FAFAFA%22%20stroke-width=%222.4%22%20stroke-linecap=%22round%22/%3E%3Cpath%20d=%22M11.5%2018.25h5.25%22%20fill=%22none%22%20stroke=%22%23FAFAFA%22%20stroke-width=%222.2%22%20stroke-linecap=%22round%22%20opacity=%220.72%22/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&family=Noto+Sans+Bengali:wght@400;500;600&display=swap">
+  <script>
+    (function () {
+      try {
+        var darkSchemes = { ink: 1, slate: 1 };
+        var validSchemes = { paper: 1, broadsheet: 1, nordic: 1, ink: 1, slate: 1, contrast: 1 };
+        var validDensities = { compact: 1, comfortable: 1, spacious: 1 };
+        var trackingMap = { tight: "-0.015em", normal: "0em", relaxed: "0.02em", wide: "0.045em" };
+        var measureMap = { narrow: "60ch", editorial: "70ch", wide: "84ch", full: "100%" };
+        var splitMaxMap = { narrow: "1120px", editorial: "1360px", wide: "1580px", full: "100%" };
+        var raw = localStorage.getItem("opendesk_appearance_v1");
+        var cfg = raw ? JSON.parse(raw) : null;
+        var scheme = cfg && validSchemes[cfg.scheme] ? cfg.scheme : "paper";
+        var root = document.documentElement;
+        root.dataset.scheme = scheme;
+        root.dataset.theme = darkSchemes[scheme] ? "dark" : "light";
+        if (cfg && validDensities[cfg.density]) root.dataset.density = cfg.density;
+        if (cfg && Number.isFinite(Number(cfg.copySize))) {
+          var sz = Math.min(22, Math.max(14, Math.round(Number(cfg.copySize))));
+          var uiSz = Math.round(Math.min(18, Math.max(13, sz * 0.88)) * 2) / 2;
+          var uiSm = Math.round(Math.min(16, Math.max(12, sz * 0.8)) * 2) / 2;
+          var uiXs = Math.round(Math.min(14.5, Math.max(11, sz * 0.72)) * 2) / 2;
+          root.style.setProperty("--copy-size", sz + "px");
+          root.style.setProperty("--ui-size", uiSz + "px");
+          root.style.setProperty("--ui-sm", uiSm + "px");
+          root.style.setProperty("--ui-xs", uiXs + "px");
+        }
+        if (cfg && Number.isFinite(Number(cfg.lineHeight))) {
+          var lh = Math.min(2.15, Math.max(1.45, Number(cfg.lineHeight)));
+          root.style.setProperty("--copy-leading", lh.toFixed(2));
+        }
+        if (cfg && trackingMap[cfg.letterSpacing]) {
+          root.style.setProperty("--copy-tracking", trackingMap[cfg.letterSpacing]);
+        }
+        if (cfg && measureMap[cfg.measure]) {
+          root.style.setProperty("--copy-measure", measureMap[cfg.measure]);
+          root.style.setProperty("--split-max-w", splitMaxMap[cfg.measure]);
+        }
+        var plexSans = '"IBM Plex Sans", "Noto Sans Bengali", "Nirmala UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        var plexMono = '"IBM Plex Mono", "Noto Sans Bengali", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+        var newsSerif = '"Newsreader", "Noto Serif Bengali", Georgia, "Times New Roman", serif';
+        var sourceSans = '"Source Sans 3", "Noto Sans Bengali", "Nirmala UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        var sysSans = '-apple-system, BlinkMacSystemFont, "Segoe UI", "Nirmala UI", "Noto Sans Bengali", sans-serif';
+        var fontMap = {
+          plex: [plexSans, plexSans, plexSans, null],
+          editorial: [plexSans, newsSerif, newsSerif, "https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;0,6..72,700;1,6..72,400&family=Noto+Serif+Bengali:wght@400;500;600&display=swap"],
+          humanist: [sourceSans, sourceSans, sourceSans, "https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&display=swap"],
+          wire: [plexSans, plexMono, plexSans, null],
+          system: [sysSans, sysSans, sysSans, null]
+        };
+        if (cfg && fontMap[cfg.font]) {
+          var fp = fontMap[cfg.font];
+          root.dataset.font = cfg.font;
+          root.style.setProperty("--font-ui", fp[0]);
+          root.style.setProperty("--font-copy", fp[1]);
+          root.style.setProperty("--font-headline", fp[2]);
+          root.style.setProperty("--font-mono", plexMono);
+          if (fp[3]) {
+            var fl = document.createElement("link");
+            fl.rel = "stylesheet";
+            fl.href = fp[3];
+            fl.setAttribute("data-font-preset", cfg.font);
+            document.head.appendChild(fl);
+          }
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- LAN PIN Auth Gate (shown only when --lan is enabled and unauthenticated) -->
+  <main id="pin-gate" class="pin-gate" hidden>
+    <form id="pin-form" class="pin-box" autocomplete="off">
+      <h1 class="pin-title">
+        <svg class="brand-mark" width="22" height="22" viewBox="0 0 32 32" aria-hidden="true">
+          <rect class="brand-mark-bg" x="1" y="1" width="30" height="30" rx="7"/>
+          <path class="brand-mark-fg" d="M17.5 7.5H9.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2H17a7.5 7.5 0 0 0 7.5-7.5v-2a7.5 7.5 0 0 0-2.4-5.5" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <path class="brand-mark-fg" d="M11.5 14h8" stroke-width="2.4" stroke-linecap="round"/>
+          <path class="brand-mark-fg" d="M11.5 18.25h5.25" stroke-width="2.2" stroke-linecap="round" opacity="0.72"/>
+        </svg>
+        <span>OpenDesk</span>
+      </h1>
+      <p class="pin-desc">Enter the shared Desk PIN to open this newsroom session.</p>
+      <label class="field-label" for="pin-input">Desk PIN</label>
+      <input
+        id="pin-input"
+        type="password"
+        inputmode="numeric"
+        maxlength="32"
+        placeholder="6-digit PIN"
+        required
+        class="input"
+      >
+      <p id="pin-error" class="form-error" hidden></p>
+      <button type="submit" class="btn btn-primary btn-full">Unlock Desk</button>
+    </form>
+  </main>
+
+  <!-- Main Application Shell -->
+  <div id="app-shell" class="app-shell" hidden>
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="mobile-rail-toggle" class="btn-icon mobile-only" type="button" aria-label="Toggle story list" aria-expanded="false" aria-controls="story-rail">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>
+          </svg>
+        </button>
+        <button id="brand-home" class="brand" type="button">
+          <svg class="brand-mark" width="18" height="18" viewBox="0 0 32 32" aria-hidden="true">
+            <rect class="brand-mark-bg" x="1" y="1" width="30" height="30" rx="7"/>
+            <path class="brand-mark-fg" d="M17.5 7.5H9.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2H17a7.5 7.5 0 0 0 7.5-7.5v-2a7.5 7.5 0 0 0-2.4-5.5" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path class="brand-mark-fg" d="M11.5 14h8" stroke-width="2.4" stroke-linecap="round"/>
+            <path class="brand-mark-fg" d="M11.5 18.25h5.25" stroke-width="2.2" stroke-linecap="round" opacity="0.72"/>
+          </svg>
+          <span>OpenDesk</span>
+        </button>
+        <span class="topbar-sep" aria-hidden="true"></span>
+        <div id="live-status" class="status-inline" role="status" aria-live="polite">
+          <span id="status-dot" class="dot dot-idle"></span>
+          <span id="status-text">Loading...</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-fetch" class="btn btn-secondary" type="button" title="Fetch Mail" aria-label="Fetch Mail">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/>
+            <path d="M13.5 2.5v2.75h-2.75"/>
+          </svg>
+          <span class="btn-label-hide-sm">Fetch Mail</span>
+        </button>
+        <button id="btn-flush" class="btn btn-primary" type="button" hidden>
+          <span>Edit Queue</span>
+          <span id="flush-count" class="count-inline">0</span>
+        </button>
+        <button id="btn-upload" class="btn btn-secondary" type="button" title="Upload PR" aria-label="Upload PR">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 10.5V2.5M4.75 5.75 8 2.5l3.25 3.25M2.5 11.5v1.25A.75.75 0 0 0 3.25 13.5h9.5a.75.75 0 0 0 .75-.75V11.5"/>
+          </svg>
+          <span class="btn-label-hide-sm">Upload PR</span>
+        </button>
+        <button id="btn-settings" class="btn btn-ghost" type="button">Settings</button>
+        <button id="btn-logout" class="btn btn-ghost" type="button" hidden title="Lock LAN session">Lock</button>
+        <button id="btn-theme" class="btn-icon" type="button" aria-label="Toggle light and dark theme" title="Toggle theme">
+          <svg id="icon-theme-moon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z"/>
+          </svg>
+          <svg id="icon-theme-sun" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" hidden>
+            <circle cx="8" cy="8" r="3"/>
+            <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Desk 2-Pane View -->
+    <div id="desk-view" class="desk-layout">
+      <div id="rail-backdrop" class="rail-backdrop" hidden></div>
+      <aside id="story-rail" class="rail" aria-label="Story Queue">
+        <div class="rail-controls">
+          <div class="tabs-bar" role="tablist" aria-label="Story filters">
+            <button class="tab-btn is-active" data-view="inbox" role="tab" aria-selected="true" type="button">
+              Inbox <span class="tab-count" data-count="inbox">0</span>
+            </button>
+            <button class="tab-btn" data-view="ready" role="tab" aria-selected="false" type="button">
+              Ready <span class="tab-count" data-count="ready">0</span>
+            </button>
+            <button class="tab-btn" data-view="needs_check" role="tab" aria-selected="false" type="button">
+              Check <span class="tab-count" data-count="needs_check">0</span>
+            </button>
+            <button class="tab-btn" data-view="published" role="tab" aria-selected="false" type="button">
+              Done <span class="tab-count" data-count="published">0</span>
+            </button>
+          </div>
+          <div class="rail-search-row">
+            <input
+              id="rail-search"
+              type="search"
+              class="input input-compact"
+              placeholder="Search stories  /"
+              aria-label="Search stories"
+            >
+            <select id="rail-date" class="select select-compact" aria-label="Date range">
+              <option value="">All</option>
+              <option value="today">Today</option>
+              <option value="7d">7 days</option>
+            </select>
+          </div>
+        </div>
+        <div id="story-list" class="story-list" role="listbox" aria-label="Stories"></div>
+      </aside>
+
+      <section id="workspace-pane" class="workspace" aria-label="Story Editor"></section>
+    </div>
+
+    <!-- Settings View -->
+    <section id="settings-view" class="settings-shell" hidden aria-label="Desk Settings"></section>
+  </div>
+
+  <!-- Upload PR Dialog -->
+  <dialog id="upload-dialog" class="dialog">
+    <form id="upload-form" class="dialog-body" method="dialog">
+      <div class="dialog-header">
+        <h2>Upload Press Release</h2>
+        <button id="upload-close" class="btn-icon" type="button" aria-label="Close dialog">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="upload-files">Documents, Photos, or .zip archive (.docx, .doc, .pdf, .txt, .jpg, .png, .zip)</label>
+        <input id="upload-files" type="file" multiple accept=".docx,.doc,.pdf,.txt,.rtf,.odt,.jpg,.jpeg,.png,.webp,.zip" class="file-input">
+      </div>
+
+      <label class="checkbox-row">
+        <input id="upload-single-story" type="checkbox">
+        <span>Combine all selected files into one story (leave unchecked to auto-split multiple PRs / .zip)</span>
+      </label>
+
+      <div class="field-row">
+        <div class="field-group">
+          <label class="field-label" for="upload-subject">Subject (optional)</label>
+          <input id="upload-subject" type="text" class="input" placeholder="e.g. Apex Bank signs Tk5,000 crore solar MoU">
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="upload-sender">Sender (optional)</label>
+          <input id="upload-sender" type="text" class="input" placeholder="desk@newsroom.org">
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label" for="upload-text">Or paste press release text directly</label>
+        <textarea id="upload-text" rows="6" class="textarea" placeholder="Paste raw English or UTF-8 Bengali press release copy..."></textarea>
+      </div>
+
+      <p id="upload-error" class="form-error" hidden></p>
+
+      <div class="dialog-footer">
+        <button id="upload-cancel" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="upload-submit" class="btn btn-primary" type="submit">Add to Queue</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Full-Resolution Photo Lightbox -->
+  <dialog id="lightbox-dialog" class="dialog dialog-lightbox">
+    <div class="lightbox-wrap">
+      <div class="lightbox-bar">
+        <span id="lightbox-caption" class="mono-meta"></span>
+        <div class="lightbox-actions">
+          <a id="lightbox-download" class="btn btn-secondary btn-sm" download>Download</a>
+          <button id="lightbox-close" class="btn-icon" type="button" aria-label="Close photo">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <path d="M4 4l8 8M12 4l-8 8"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <img id="lightbox-img" class="lightbox-img" alt="">
+    </div>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

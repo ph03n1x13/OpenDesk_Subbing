@@ -1,12 +1,11 @@
 """
-pipeline/utils.py — Shared Cross-Platform Paths, Logging, Slugs & Process Locking
-=================================================================================
-All modules import path constants and file helpers from here so Linux, macOS, and
-Windows behave identically:
-1. Every file path uses `pathlib.Path` (never hardcoded `/` or `\\`).
-2. All file reads/writes explicitly specify `encoding="utf-8"`.
-3. Terminal stdout prints strictly ASCII-safe strings so Windows PowerShell/CMD
-   (`cp1252`) never crashes on Bengali or typographic Unicode characters.
+pipeline/utils.py — Shared Cross-Platform Paths, Blobs, Logging & File Locking
+==============================================================================
+1. Every path uses `pathlib.Path` (cross-platform Linux/macOS/Windows).
+2. All file reads/writes specify `encoding="utf-8"`.
+3. Terminal stdout prints strictly ASCII-safe strings so Windows cp1252 never crashes.
+4. Advisory single-instance locking uses `filelock.FileLock`.
+5. Raw attachments are stored once in content-addressed `blobs/<sha[:2]>/<sha><ext>`.
 """
 
 from __future__ import annotations
@@ -17,39 +16,25 @@ import datetime
 import hashlib
 import logging
 from logging.handlers import RotatingFileHandler
+import mimetypes
 import os
-import re
-import shutil
 from pathlib import Path
+import re
 from typing import Iterator
 
+from filelock import FileLock, Timeout
+
 # ---------------------------------------------------------------------------
-# 1. PROJECT DIRECTORY CONSTANTS
+# 1. PROJECT & WORKSPACE PATHS
 # ---------------------------------------------------------------------------
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parent
+WEB_DIR = PROJECT_ROOT / "web"
 
-ENV_FILE = PROJECT_ROOT / ".env"
-ENV_EXAMPLE_FILE = PROJECT_ROOT / ".env.example"
-CONFIG_FILE = PROJECT_ROOT / "config.json"
-CONFIG_EXAMPLE_FILE = PROJECT_ROOT / "config.example.json"
-STYLE_GUIDE_FILE = PROJECT_ROOT / "style_guide.md"
-REQUIREMENTS_FILE = PROJECT_ROOT / "requirements.txt"
+STYLE_GUIDE_DEFAULT_FILE = PROJECT_ROOT / "style_guide.md"
 
-STATE_DIR = PROJECT_ROOT / "state"
-STAGING_BATCH_DIR = STATE_DIR / ".staging"
-LEDGER_DB_FILE = STATE_DIR / "archive_ledger.db"
-LOCK_FILE = STATE_DIR / "pipeline.lock"
-
-LOGS_DIR = PROJECT_ROOT / "logs"
-LOG_FILE = LOGS_DIR / "pipeline.log"
-
-WORKSPACE_DIR = PROJECT_ROOT / "workspace"
-STAGING_MAIL_DIR = WORKSPACE_DIR / ".staging_mail"
-UNEDITED_DIR = WORKSPACE_DIR / "unedited"
-READY_FOR_CMS_DIR = WORKSPACE_DIR / "ready_for_cms"
-NEEDS_CHECK_DIR = WORKSPACE_DIR / "needs_check"
-UPLOADED_TO_CMS_DIR = WORKSPACE_DIR / "uploaded_to_cms"
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
 
 
 @dataclass(frozen=True)
@@ -67,36 +52,34 @@ class WorkspacePaths:
         return self.root / "config.json"
 
     @property
+    def state_style_guide_file(self) -> Path:
+        return self.state_dir / "style_guide.md"
+
+    @property
+    def style_guide_file(self) -> Path:
+        override = self.state_style_guide_file
+        if override.is_file():
+            return override
+        local = self.root / "style_guide.md"
+        if local.is_file() or self.root == PROJECT_ROOT:
+            return local
+        return STYLE_GUIDE_DEFAULT_FILE
+
+    @property
     def state_dir(self) -> Path:
         return self.root / "state"
 
     @property
-    def staging_batch_dir(self) -> Path:
-        return self.state_dir / ".staging"
-
-    @property
-    def batch_in_file(self) -> Path:
-        return self.staging_batch_dir / "batch_in.txt"
-
-    @property
-    def batch_manifest_file(self) -> Path:
-        return self.staging_batch_dir / "batch_manifest.json"
-
-    @property
-    def batch_out_file(self) -> Path:
-        return self.staging_batch_dir / "batch_out.txt"
-
-    @property
-    def flush_state_file(self) -> Path:
-        return self.state_dir / "last_daily_flush.json"
-
-    @property
-    def ledger_db_file(self) -> Path:
-        return self.state_dir / "archive_ledger.db"
+    def db_file(self) -> Path:
+        return self.state_dir / "desk.db"
 
     @property
     def lock_file(self) -> Path:
-        return self.state_dir / "pipeline.lock"
+        return self.state_dir / "desk.lock"
+
+    @property
+    def blobs_dir(self) -> Path:
+        return self.root / "blobs"
 
     @property
     def logs_dir(self) -> Path:
@@ -105,30 +88,6 @@ class WorkspacePaths:
     @property
     def log_file(self) -> Path:
         return self.logs_dir / "pipeline.log"
-
-    @property
-    def workspace_dir(self) -> Path:
-        return self.root / "workspace"
-
-    @property
-    def staging_mail_dir(self) -> Path:
-        return self.workspace_dir / ".staging_mail"
-
-    @property
-    def unedited_dir(self) -> Path:
-        return self.workspace_dir / "unedited"
-
-    @property
-    def ready_for_cms_dir(self) -> Path:
-        return self.workspace_dir / "ready_for_cms"
-
-    @property
-    def needs_check_dir(self) -> Path:
-        return self.workspace_dir / "needs_check"
-
-    @property
-    def uploaded_to_cms_dir(self) -> Path:
-        return self.workspace_dir / "uploaded_to_cms"
 
 
 _ACTIVE_PATHS = WorkspacePaths(PROJECT_ROOT)
@@ -140,7 +99,7 @@ def get_paths() -> WorkspacePaths:
 
 
 def reset_logger() -> None:
-    """Close and detach active file handlers so log targets can switch cleanly in tests."""
+    """Close and detach active file handlers so log targets switch cleanly in tests."""
     global _LOGGER
     logger = logging.getLogger("opendesk_subbing")
     for handler in list(logger.handlers):
@@ -154,7 +113,7 @@ def reset_logger() -> None:
 
 @contextmanager
 def use_workspace_root(root: Path) -> Iterator[WorkspacePaths]:
-    """Temporarily route all pipeline state, workspace, config, and logs to `root`."""
+    """Temporarily route all state, blobs, config, and logs to `root`."""
     global _ACTIVE_PATHS
     prev_paths = _ACTIVE_PATHS
     reset_logger()
@@ -166,68 +125,115 @@ def use_workspace_root(root: Path) -> Iterator[WorkspacePaths]:
         _ACTIVE_PATHS = prev_paths
 
 
-def ensure_workspace_Skeleton() -> None:
-    """Create all runtime state, log, and workspace directories if missing."""
+def ensure_runtime_dirs() -> None:
+    """Create runtime state, blobs, and logs directories if missing."""
     paths = get_paths()
-    for folder in (
-        paths.state_dir,
-        paths.staging_batch_dir,
-        paths.logs_dir,
-        paths.workspace_dir,
-        paths.staging_mail_dir,
-        paths.unedited_dir,
-        paths.ready_for_cms_dir,
-        paths.needs_check_dir,
-        paths.uploaded_to_cms_dir,
-    ):
+    for folder in (paths.state_dir, paths.blobs_dir, paths.logs_dir):
         folder.mkdir(parents=True, exist_ok=True)
-    # Apply owner-only directory permissions (0700) to private runtime state & logs on POSIX
-    if os.name != "nt":
-        for private_dir in (paths.state_dir, paths.logs_dir):
-            try:
-                private_dir.chmod(0o700)
-            except OSError:
-                pass
 
 
+# ---------------------------------------------------------------------------
+# 2. FILE PERMISSIONS & ATOMIC I/O
+# ---------------------------------------------------------------------------
 def harden_private_file_permissions(*paths: Path) -> None:
-    """Restrict sensitive files (e.g. `.env`, `config.json`) to owner read/write (`0600`) on POSIX."""
+    """Restrict sensitive files (`.env`, `config.json`) to owner read/write (`0600`) on POSIX."""
     if os.name == "nt":
         return
     for p in paths:
-        if p.is_file():
-            try:
-                p.chmod(0o600)
-            except OSError:
-                pass
+        try:
+            if p.is_file():
+                os.chmod(p, 0o600)
+        except OSError:
+            pass
 
 
 def is_file_group_or_world_accessible(path: Path) -> bool:
-    """Return True on POSIX if `path` exposes any group or world permission bits (`mode & 0o077`)."""
+    """Return True on POSIX if `path` has group or world read/write/exec permission bits."""
     if os.name == "nt" or not path.is_file():
         return False
-    return bool(path.stat().st_mode & 0o077)
+    try:
+        return bool(path.stat().st_mode & 0o077)
+    except OSError:
+        return False
+
+
+def atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write bytes via a sibling `.tmp` file + `os.replace`."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(target)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def atomic_write_text(target: Path, content: str) -> None:
+    """Atomically write UTF-8 text via a sibling `.tmp` file."""
+    atomic_write_bytes(target, content.encode("utf-8"))
 
 
 # ---------------------------------------------------------------------------
-# 2. LOGGING & SAFE CONSOLE OUTPUT
+# 3. CONTENT-ADDRESSED BLOB STORE (`blobs/<sha[:2]>/<sha><ext>`)
+# ---------------------------------------------------------------------------
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def save_blob(data: bytes, ext: str = "") -> tuple[str, Path]:
+    """Store immutable bytes once under `blobs/<sha[:2]>/<sha><ext>` and return `(sha256, path)`."""
+    digest = sha256_bytes(data)
+    clean_ext = ext.lower().strip()
+    if not SAFE_EXT_RE.match(clean_ext):
+        clean_ext = ""
+    bucket = get_paths().blobs_dir / digest[:2]
+    target = bucket / f"{digest}{clean_ext}"
+    if not target.is_file():
+        # Reuse existing blob with same digest even if extension differed
+        existing = find_blob_path(digest)
+        if existing is not None:
+            return digest, existing
+        atomic_write_bytes(target, data)
+    return digest, target
+
+
+def find_blob_path(sha256: str) -> Path | None:
+    """Safely locate a stored blob by 64-char hex SHA-256 (immune to path traversal)."""
+    digest = (sha256 or "").strip().lower()
+    if not SHA256_HEX_RE.match(digest):
+        return None
+    bucket = get_paths().blobs_dir / digest[:2]
+    if not bucket.is_dir():
+        return None
+    for candidate in bucket.iterdir():
+        if candidate.is_file() and candidate.name.startswith(digest):
+            return candidate
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 4. ASCII-SAFE CONSOLE & ROTATING FILE LOGGING
 # ---------------------------------------------------------------------------
 def ascii_safe(text: str) -> str:
-    """Convert non-ASCII characters into safe escapes for Windows cp1252 consoles."""
-    return text.encode("ascii", "backslashreplace").decode("ascii")
+    """Strip/replace non-ASCII characters so Windows PowerShell/CMD never crashes."""
+    return text.encode("ascii", errors="replace").decode("ascii")
 
 
 def console(message: str) -> None:
-    """Print an ASCII-safe timestamped status line to stdout."""
-    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{stamp}] {ascii_safe(message)}", flush=True)
+    """Print an ASCII-safe message to stdout with immediate flush."""
+    print(ascii_safe(message), flush=True)
 
 
 _LOGGER: logging.Logger | None = None
 
 
 def get_logger() -> logging.Logger:
-    """Return a UTF-8 rotating file logger (`logs/pipeline.log`, 5 MB x 5 backups)."""
+    """Return a rotating UTF-8 logger writing to `logs/pipeline.log`."""
     global _LOGGER
     if _LOGGER is not None:
         return _LOGGER
@@ -241,12 +247,12 @@ def get_logger() -> logging.Logger:
     if not logger.handlers:
         handler = RotatingFileHandler(
             paths.log_file,
-            maxBytes=5 * 1024 * 1024,
+            maxBytes=2 * 1024 * 1024,
             backupCount=5,
             encoding="utf-8",
         )
         formatter = logging.Formatter(
-            fmt="[%(asctime)s] %(levelname)-7s | %(message)s",
+            fmt="%(asctime)s | %(levelname)-5s | %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
         handler.setFormatter(formatter)
@@ -257,203 +263,115 @@ def get_logger() -> logging.Logger:
 
 
 def log_event(stage: str, message: str, *, also_print: bool = False) -> None:
-    """Write a structured UTF-8 audit line to `logs/pipeline.log` (and optionally console)."""
-    line = f"{stage:<16} | {message}"
-    get_logger().info(line)
+    """Write a structured line to `logs/pipeline.log` and optionally print ASCII-safe stdout."""
+    get_logger().info("[%s] %s", stage, message)
     if also_print:
-        console(f"{stage}: {message}")
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        console(f"[{ts}] {stage}: {message}")
 
 
 # ---------------------------------------------------------------------------
-# 3. CROSS-PLATFORM SLUGS, HASHES & ATOMIC FILE HELPERS
+# 5. FILENAME, SLUG & TIMESTAMP HELPERS
 # ---------------------------------------------------------------------------
-# Characters forbidden in Windows or POSIX filenames, plus control chars
-WINDOWS_RESERVED_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
-WINDOWS_DEVICE_NAMES = {
+INVALID_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+MULTI_SPACE_RE = re.compile(r"[\s\-_]+")
+WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
-    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
 }
 
 
 def safe_filename(name: str, fallback: str = "attachment") -> str:
-    """
-    Sanitize an arbitrary email attachment filename for safe saving on Windows & Linux.
-    Preserves UTF-8 Bengali and Latin letters while removing path separators and reserved chars.
-    """
-    cleaned = WINDOWS_RESERVED_RE.sub("_", name).strip(" .")
-    cleaned = re.sub(r"\s+", " ", cleaned)
+    """Sanitize an untrusted filename for Windows, macOS, and Linux."""
+    cleaned = INVALID_FS_CHARS.sub("_", name or "").strip(" .")
+    cleaned = re.sub(r"\s+", "_", cleaned)
     if not cleaned:
         return fallback
-    stem = Path(cleaned).stem
-    suffix = Path(cleaned).suffix
-    if stem.upper() in WINDOWS_DEVICE_NAMES:
-        stem = f"_{stem}"
-    # Keep stem reasonably bounded so deep folder paths never hit Windows 260-char MAX_PATH
-    if len(stem) > 80:
-        stem = stem[:80].rstrip(" ._")
-    return f"{stem}{suffix}"
+    stem_check = cleaned.split(".", 1)[0].upper()
+    if stem_check in WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    if len(cleaned) > 120:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and len(ext) <= 10:
+            cleaned = f"{stem[:105]}.{ext}"
+        else:
+            cleaned = cleaned[:120]
+    return cleaned
 
 
 def safe_slug(text: str, max_len: int = 60, fallback: str = "Press_Release") -> str:
-    """
-    Turn a headline or email subject into a clean, readable folder/file base name.
-    Example:
-        "Prime Bank signs Tk5,000 crore MoU with Toyo Auto!"
-        -> "Prime_Bank_signs_Tk5000_crore_MoU_with_Toyo_Auto"
-    """
-    # Strip common forwarding prefixes first (`Fwd:`, `Re:`, `[External]`)
-    stripped = re.sub(r"^(?:\s*(?:fwd?|re|fw)\s*:\s*)+", "", text, flags=re.IGNORECASE)
-    stripped = WINDOWS_RESERVED_RE.sub(" ", stripped)
-    # Keep Unicode letters/marks/numbers (supports both English & UTF-8 Bengali), replace punctuation with spaces
-    cleaned = re.sub(r"[^\w\u0980-\u09FF\s-]", "", stripped, flags=re.UNICODE)
-    tokens = [tok for tok in re.split(r"[\s_]+", cleaned.strip()) if tok]
-    if not tokens:
+    """Build a clean ASCII slug suitable for download filenames."""
+    raw = text or ""
+    ascii_only = raw.encode("ascii", errors="ignore").decode("ascii")
+    ascii_only = INVALID_FS_CHARS.sub(" ", ascii_only)
+    ascii_only = re.sub(r"[^A-Za-z0-9\s\-]", "", ascii_only)
+    slug = MULTI_SPACE_RE.sub("_", ascii_only).strip("_")
+    if not slug:
         return fallback
-
-    slug = "_".join(tokens)
     if len(slug) > max_len:
-        # Cut cleanly on word boundary if possible
         cut = slug[:max_len]
         if "_" in cut:
             cut = cut.rsplit("_", 1)[0]
-        slug = cut.strip("._-") or slug[:max_len]
-
-    if slug.upper() in WINDOWS_DEVICE_NAMES:
-        slug = f"PR_{slug}"
-    return slug or fallback
+        slug = cut.strip("_") or slug[:max_len]
+    return slug
 
 
-def sha256_bytes(data: bytes) -> str:
-    """Return hex SHA-256 digest of raw bytes."""
-    return hashlib.sha256(data).hexdigest()
+def guess_mime(filename: str, fallback: str = "application/octet-stream") -> str:
+    """Guess MIME type from a filename with a safe default fallback."""
+    guessed, _ = mimetypes.guess_type(filename)
+    return guessed or fallback
 
 
-def sha256_text(text: str) -> str:
-    """Return hex SHA-256 digest of a UTF-8 string."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def atomic_write_bytes(target: Path, data: bytes) -> None:
-    """Write bytes to a `.part` sibling first, then atomically replace `target`."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    part = target.with_name(f".{target.name}.part")
-    part.write_bytes(data)
-    part.replace(target)
-
-
-def atomic_write_text(target: Path, content: str) -> None:
-    """Write UTF-8 text atomically via a `.part` file."""
-    atomic_write_bytes(target, content.encode("utf-8"))
-
-
-def unique_dir_path(parent: Path, folder_name: str) -> Path:
-    """Return a non-colliding directory path inside `parent`."""
-    parent.mkdir(parents=True, exist_ok=True)
-    candidate = parent / folder_name
-    counter = 2
-    while candidate.exists():
-        candidate = parent / f"{folder_name}_{counter}"
-        counter += 1
-    return candidate
-
-
-def unique_file_path(parent: Path, filename: str) -> Path:
-    """Return a non-colliding file path inside `parent`."""
-    parent.mkdir(parents=True, exist_ok=True)
-    clean_name = safe_filename(filename)
-    candidate = parent / clean_name
-    stem, suffix = candidate.stem, candidate.suffix
-    counter = 2
-    while candidate.exists():
-        candidate = parent / f"{stem}_{counter}{suffix}"
-        counter += 1
-    return candidate
+def detect_language(text: str) -> str:
+    """Classify extracted text as English ('en') or UTF-8 Bengali ('bn')."""
+    latin_chars = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
+    bangla_chars = sum(1 for ch in text if "\u0980" <= ch <= "\u09FF")
+    total_alpha = latin_chars + bangla_chars
+    if total_alpha == 0:
+        return "en"
+    return "en" if (latin_chars / total_alpha) >= 0.55 else "bn"
 
 
 def now_iso() -> str:
-    """Current local timestamp in ISO-8601 format (seconds precision)."""
-    return datetime.datetime.now().isoformat(timespec="seconds")
+    return datetime.datetime.now().replace(microsecond=0).isoformat()
 
 
 def today_str() -> str:
-    """Current local date as `YYYY-MM-DD`."""
     return datetime.date.today().isoformat()
 
 
 # ---------------------------------------------------------------------------
-# 4. SINGLE-INSTANCE PROCESS LOCK (`state/pipeline.lock`)
+# 6. ADVISORY PROCESS LOCK (`filelock`)
 # ---------------------------------------------------------------------------
-def _is_pid_alive(pid: int) -> bool:
-    """Check whether a given OS process ID is still running."""
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        # On Windows, `os.kill(pid, 0)` raises SystemError/OSError inconsistently;
-        # check `tasklist` output safely without opening a console window.
-        import subprocess
-
-        kwargs = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
-        res = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-            capture_output=True,
-            text=True,
-            check=False,
-            **kwargs,
-        )
-        return str(pid) in res.stdout
-    else:
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-
-
 class ProcessLock:
-    """
-    Context manager preventing two `--once` cron jobs or `--daemon` instances
-    from running concurrently. Automatically cleans up stale locks left behind
-    if a previous process crashed or lost power.
-    """
+    """Non-blocking cross-platform OS advisory lock backed by `filelock`."""
 
-    def __init__(self, lock_path: Path | None = None, max_stale_seconds: int = 7200) -> None:
-        self.lock_path = lock_path if lock_path is not None else get_paths().lock_file
-        self.max_stale_seconds = max_stale_seconds
+    def __init__(self, lock_file: Path | None = None) -> None:
+        self.lock_file = lock_file if lock_file is not None else get_paths().lock_file
+        self._lock = FileLock(str(self.lock_file), timeout=0)
         self.acquired = False
 
     def acquire(self) -> bool:
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if self.lock_path.exists():
-            try:
-                raw = self.lock_path.read_text(encoding="utf-8").strip()
-                existing_pid = int(raw.split()[0])
-                age = datetime.datetime.now().timestamp() - self.lock_path.stat().st_mtime
-                if _is_pid_alive(existing_pid) and age < self.max_stale_seconds:
-                    return False
-            except (ValueError, OSError, IndexError):
-                pass
-            # Stale lock from a dead process -> remove safely
-            self.lock_path.unlink(missing_ok=True)
-
+        self.lock_file.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with self.lock_path.open("x", encoding="utf-8") as fh:
-                fh.write(f"{os.getpid()} {now_iso()}\n")
+            self._lock.acquire(timeout=0)
             self.acquired = True
             return True
-        except FileExistsError:
+        except Timeout:
+            self.acquired = False
             return False
 
     def release(self) -> None:
         if self.acquired:
-            self.lock_path.unlink(missing_ok=True)
+            try:
+                self._lock.release()
+            except Exception:
+                pass
             self.acquired = False
 
     def __enter__(self) -> bool:
         return self.acquire()
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.release()

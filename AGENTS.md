@@ -1,15 +1,9 @@
-# OpenDesk_Subbing — Agent Operational Rules (`AGENTS.md`)
+# OpenDesk_Subbing — Agent Rules
 
-Open-source newsroom automation desk for collecting press releases over IMAP, deduplicating cross-format & re-angled PRs (`0` LLM tokens), batch-editing into **British English**, and assembling human-ready story folders (`workspace/ready_for_cms/YYYY-MM-DD/<NNN_Headline>/`).
+See `README.md` for architecture/CLI and `style_guide.md` for British English editorial rules.
 
-## Key Reference Documents
-- `README.md` — Quickstart, CLI commands, and operator guide.
-- `PROJECT_EXECUTIVE_OVERVIEW.md` — Token economics, Free-Tier quota optimisation, and deduplication features.
-- `TECHNICAL_ARCHITECTURE.md` — Full engineering blueprint, SQLite schema, and module design.
-- `style_guide.md` — Mandatory British English & Bengali translation newsroom stylebook.
-
-## Strict Operational Rules
-1. **Secrets & Privacy:** Never read, print, commit, or expose values inside `.env` or personal email addresses inside `config.json`. Only `.env.example` and `config.example.json` are tracked in Git.
-2. **Zero-Token Binary Parsing:** Never open raw `.docx`, `.doc`, or `.pdf` files directly with LLM `read` tools. Always run `run_pipeline.py` (`python3` on Linux/macOS, `python` on Windows).
-3. **Editorial Accuracy:** All edited copy must be in **British English** (`organisation`, `programme`, `per cent`, `Tk5,000 crore`) with zero fabrication and zero silent fixes of inconsistent figures/dates.
-4. **Cross-Platform Safety (Linux, macOS & Windows):** Use `pathlib.Path` exclusively, pass `encoding="utf-8"` on all file I/O, and keep terminal `stdout` strictly ASCII-safe.
+1. **Secrets & privacy:** Never read, print, commit, or expose `.env` or personal emails in `config.json`. API responses must never return raw passwords, API keys, or `DESK_PIN`.
+2. **Binary documents:** Never read raw `.docx`, `.doc`, or `.pdf` files directly with LLM file tools; use `pipeline/extractor.py` or `run_pipeline.py`.
+3. **Editorial accuracy:** Output British English (`organisation`, `programme`, `per cent`, `Tk5,000 crore`) with zero fabrication and zero silent fixes of inconsistent figures or dates.
+4. **Cross-platform safety:** Use `pathlib.Path`, `encoding="utf-8"` on all file I/O, and ASCII-safe terminal `stdout`.
+5. **Frontend XSS safety:** Never interpolate untrusted PR copy, subjects, or filenames into `innerHTML`; use `textContent`.
