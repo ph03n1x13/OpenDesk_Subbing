@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any, Iterator, Literal
 
+from .config import parse_collect_since
 from .dedup import (
     DedupDecision,
     compute_anchor_overlap,
@@ -218,7 +219,11 @@ class DeskStore:
         *,
         ignore_non_whitelist: bool = False,
     ) -> bool:
-        extra = " AND disposition != 'NON_WHITELIST'" if ignore_non_whitelist else ""
+        extra = (
+            " AND disposition NOT IN ('NON_WHITELIST', 'BEFORE_CUTOFF')"
+            if ignore_non_whitelist
+            else ""
+        )
         with self._connect() as conn:
             if conn.execute(
                 f"SELECT 1 FROM seen_emails WHERE imap_key = ?{extra}", (imap_key,)
@@ -232,17 +237,30 @@ class DeskStore:
         return False
 
     def get_known_imap_keys(
-        self, prefix: str, *, allowed_senders: set[str] | None = None
+        self,
+        prefix: str,
+        *,
+        allowed_senders: set[str] | None = None,
+        collect_since: str = "",
     ) -> set[str]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT imap_key, disposition, sender FROM seen_emails WHERE imap_key LIKE ?",
+                "SELECT imap_key, disposition, sender, received_at FROM seen_emails WHERE imap_key LIKE ?",
                 (f"{prefix}%",),
             ).fetchall()
         allowed = {s.lower() for s in (allowed_senders or set())}
+        cutoff_dt = parse_collect_since(collect_since) if collect_since else None
+        cutoff = cutoff_dt.isoformat(timespec="seconds") if cutoff_dt is not None else ""
         known: set[str] = set()
         for r in rows:
-            if r["disposition"] == "NON_WHITELIST" and str(r["sender"] or "").lower() in allowed:
+            recv = str(r["received_at"] or "")
+            if cutoff and recv and recv < cutoff:
+                known.add(str(r["imap_key"]))
+                continue
+            if (
+                r["disposition"] in ("NON_WHITELIST", "BEFORE_CUTOFF")
+                and str(r["sender"] or "").lower() in allowed
+            ):
                 continue
             known.add(str(r["imap_key"]))
         return known
@@ -269,9 +287,10 @@ class DeskStore:
                 ON CONFLICT(imap_key) DO UPDATE SET
                     message_id = COALESCE(excluded.message_id, seen_emails.message_id),
                     forwarded_from = COALESCE(excluded.forwarded_from, seen_emails.forwarded_from),
+                    received_at = excluded.received_at,
                     disposition = excluded.disposition,
                     story_id = COALESCE(excluded.story_id, seen_emails.story_id)
-                WHERE seen_emails.disposition = 'NON_WHITELIST'
+                WHERE seen_emails.disposition IN ('NON_WHITELIST', 'BEFORE_CUTOFF')
                 """,
                 (
                     imap_key,

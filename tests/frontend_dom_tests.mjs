@@ -93,6 +93,7 @@ class FakeNode {
   setAttribute(k, v) {
     const sv = String(v);
     this.attributes.set(k, sv);
+    if (k === "id") this.id = sv;
     if (k === "href") this.href = sv;
     if (k === "download") this.download = sv;
     if (k === "value") this.value = sv;
@@ -193,9 +194,16 @@ class FakeNode {
           matches.push(node);
           break;
         }
-        if (p.startsWith(".") && node.classList.contains(p.slice(1))) {
+        if (p.startsWith("#") && (node.id === p.slice(1) || node.getAttribute?.("id") === p.slice(1))) {
           matches.push(node);
           break;
+        }
+        if (p.startsWith(".")) {
+          if (node.classList && node.classList.contains(p.slice(1))) {
+            matches.push(node);
+            break;
+          }
+          continue;
         }
         const linkMatch = p.match(/^link\[data-font-preset="([^"]+)"\]$/);
         if (linkMatch && node.tagName === "LINK" && node.dataset.fontPreset === linkMatch[1]) {
@@ -264,6 +272,7 @@ installDomGlobals();
 
 const { renderStoryWorkspace, buildCmsTextFromFields } = await import("../web/js/story_view.js");
 const { applyAppearance, toggleLightDark } = await import("../web/js/appearance.js");
+const { renderSettingsView } = await import("../web/js/settings.js");
 
 function makeStory(overrides = {}) {
   return {
@@ -488,4 +497,142 @@ test("6. Interactive Ctrl+S after 409 Conflict rebases onto current revision whe
   assert.deepEqual(seenRevisions, [3, 7]);
   assert.equal(ctrl.isDirty(), false);
   ctrl.destroy();
+});
+
+test("7. Mail & Filters settings tab renders collect_since & lookback_days, populates local From Now, Clear, and saves", async () => {
+  installDomGlobals();
+  let savedPayloads = [];
+  let currentSettings = {
+    config: {
+      mailbox: {
+        poll_interval_seconds: 180,
+        lookback_days: 7,
+        collect_since: "2026-12-10T09:15:30",
+        imap_folder: "INBOX",
+        leave_untouched_in_inbox: true,
+        optional_move_to_folder: "",
+      },
+      filtering: {
+        allowed_senders: ["editor@newsroom.org"],
+        blocked_senders: [],
+        blocked_domains: [],
+        blocked_subject_keywords: ["invoice"],
+        inspect_forwarded_headers: true,
+      },
+      batch_trigger: {
+        batch_trigger_count: 5,
+        max_wait_minutes: 45,
+        daily_flush_times: ["17:00"],
+      },
+      llm_providers: {
+        model_chain: [{ provider: "gemini", model: "gemini-4-hydrogen" }],
+      },
+    },
+    secrets: {
+      imap_host: "imap.newsroom.org",
+      imap_port: 993,
+      email_address: "desk@newsroom.org",
+      imap_password_set: true,
+      gemini_key_set: true,
+      gemini_key_hint: "...1234",
+      openrouter_key_set: false,
+      openrouter_key_hint: "",
+      desk_pin_set: false,
+    },
+    style_guide: "# Rules",
+    diagnostics: {},
+  };
+
+  globalThis.fetch = async (url, opts = {}) => {
+    if (url === "/api/settings" && (!opts.method || opts.method === "GET")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        json: async () => structuredClone(currentSettings),
+      };
+    }
+    if (url.startsWith("/api/activity")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        json: async () => ({ items: [] }),
+      };
+    }
+    if (url === "/api/settings" && opts.method === "PUT") {
+      const payload = JSON.parse(opts.body);
+      savedPayloads.push(payload);
+      currentSettings.config = structuredClone(payload.config);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        json: async () => structuredClone(currentSettings),
+      };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const container = document.createElement("section");
+  document.body.append(container);
+  const toasts = [];
+  let savedCount = 0;
+
+  await renderSettingsView(container, {
+    initialTab: "mail",
+    onClose: () => {},
+    onSaved: () => { savedCount += 1; },
+    onToast: (m) => toasts.push(m),
+  });
+
+  const collectInput = container.querySelector("#set-collect-since");
+  const lookbackInput = container.querySelector("#set-lookback-days");
+  const fromNowBtn = container.querySelector("#btn-collect-since-now");
+  const clearBtn = container.querySelector("#btn-collect-since-clear");
+  assert.ok(collectInput, "collect_since input mounted");
+  assert.ok(lookbackInput, "lookback_days input mounted");
+  assert.equal(collectInput.getAttribute("type"), "datetime-local");
+  assert.equal(collectInput.getAttribute("step"), "1");
+  assert.equal(collectInput.value, "2026-12-10T09:15:30");
+  assert.equal(lookbackInput.value, "7");
+
+  // Click Clear -> empties value
+  await clearBtn.dispatch("click");
+  assert.equal(collectInput.value, "");
+
+  // Click From Now -> populates local wall-clock YYYY-MM-DDTHH:MM:SS
+  const before = new Date();
+  await fromNowBtn.dispatch("click");
+  const after = new Date();
+  assert.match(collectInput.value, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/);
+  const parsedLocal = new Date(collectInput.value);
+  assert.ok(
+    parsedLocal.getTime() >= before.getTime() - 1000 && parsedLocal.getTime() <= after.getTime() + 1000,
+    `From Now timestamp ${collectInput.value} matches local wall-clock time`
+  );
+  const pickedCutoff = collectInput.value;
+
+  // Edit lookback_days above 90 to verify clamping on save, and switch tabs to verify draft persistence
+  lookbackInput.value = "120";
+  await lookbackInput.dispatch("input");
+
+  const tabs = container.querySelectorAll(".subtab");
+  const aiTabBtn = tabs.find((b) => b.textContent === "AI & Batching");
+  const mailTabBtn = tabs.find((b) => b.textContent === "Mail & Filters");
+  await aiTabBtn.dispatch("click");
+  const mailTabBtnAfter = container.querySelectorAll(".subtab").find((b) => b.textContent === "Mail & Filters");
+  assert.ok(mailTabBtn || mailTabBtnAfter);
+  await mailTabBtnAfter.dispatch("click");
+
+  assert.equal(container.querySelector("#set-collect-since").value, pickedCutoff);
+  assert.equal(container.querySelector("#set-lookback-days").value, "120");
+
+  // Submit form -> PUT /api/settings persists collect_since and clamps lookback_days to 90
+  const form = container.querySelector("form");
+  await form.dispatch("submit");
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].config.mailbox.collect_since, pickedCutoff);
+  assert.equal(savedPayloads[0].config.mailbox.lookback_days, 90);
+  assert.equal(savedCount, 1);
 });

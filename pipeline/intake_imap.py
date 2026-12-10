@@ -24,7 +24,7 @@ try:
 except ImportError:  # pragma: no cover
     import fitz as pymupdf  # type: ignore[no-redef]
 
-from .config import Secrets
+from .config import Secrets, parse_collect_since
 from .extractor import clean_whitespace, html_to_plain_text, trim_boilerplate
 from .store import DeskStore
 from .utils import guess_mime, log_event, now_iso, safe_filename
@@ -40,18 +40,30 @@ HEADER_FETCH_BATCH_SIZE = 50
 UID_IN_FETCH_RE = re.compile(rb"\bUID\s+(\d+)\b", re.IGNORECASE)
 
 
-def _parse_email_date_iso(raw_date: str) -> str:
-    """Parse an RFC 2822 email Date header into consistent local ISO-8601 format."""
+def _parse_email_date(raw_date: str) -> datetime.datetime:
+    """Parse an RFC 2822/5322 email Date header into a local naive seconds-precision `datetime`."""
     val = (raw_date or "").strip()
     if not val:
-        return now_iso()
+        return datetime.datetime.now().replace(microsecond=0)
     try:
         dt = email.utils.parsedate_to_datetime(val)
         if dt.tzinfo is not None:
-            dt = dt.astimezone().replace(tzinfo=None)
-        return dt.replace(microsecond=0).isoformat()
+            return dt.astimezone().replace(tzinfo=None, microsecond=0)
+        parsed_tz = email.utils.parsedate_tz(val)
+        if parsed_tz is not None and parsed_tz[9] == 0:
+            return (
+                dt.replace(tzinfo=datetime.timezone.utc)
+                .astimezone()
+                .replace(tzinfo=None, microsecond=0)
+            )
+        return dt.replace(microsecond=0)
     except Exception:
-        return now_iso()
+        return datetime.datetime.now().replace(microsecond=0)
+
+
+def _parse_email_date_iso(raw_date: str) -> str:
+    """Parse an RFC 2822/5322 email Date header into consistent local ISO-8601 format."""
+    return _parse_email_date(raw_date).isoformat(timespec="seconds")
 
 
 def _format_imap_date(d: datetime.date) -> str:
@@ -385,6 +397,7 @@ def _process_unseen_uid(
     seen_keys: set[str],
     ingest_fn: Callable[..., dict[str, Any]],
     readonly: bool = True,
+    collect_since_dt: datetime.datetime | None = None,
 ) -> str | None:
     """Process one unseen IMAP UID; return final disposition if ingested, else None."""
     filt_cfg = config["filtering"]
@@ -394,7 +407,16 @@ def _process_unseen_uid(
     msg_id = decode_mime_header(str(hdr_msg.get("Message-ID") or ""))
     outer_sender = _extract_sender_from_header(hdr_msg)
     subject = decode_mime_header(str(hdr_msg.get("Subject") or ""))
-    date_hdr = _parse_email_date_iso(decode_mime_header(str(hdr_msg.get("Date") or "")))
+    msg_dt = _parse_email_date(decode_mime_header(str(hdr_msg.get("Date") or "")))
+    date_hdr = msg_dt.isoformat(timespec="seconds")
+
+    if collect_since_dt is not None and msg_dt < collect_since_dt:
+        store.record_seen_email(
+            imap_key=imap_key, message_id=msg_id, sender=outer_sender,
+            forwarded_from=None, subject=subject, received_at=date_hdr, disposition="BEFORE_CUTOFF",
+        )
+        seen_keys.add(imap_key)
+        return None
 
     if store.is_email_seen(imap_key, msg_id, ignore_non_whitelist=True):
         store.record_seen_email(
@@ -500,6 +522,11 @@ def poll_mailbox_impl(
     uids_to_move: list[bytes] = []
 
     try:
+        collect_since_dt = parse_collect_since(str(mb_cfg.get("collect_since", "") or ""))
+        collect_since_iso = (
+            collect_since_dt.isoformat(timespec="seconds") if collect_since_dt is not None else ""
+        )
+
         imap = imap_cls(secrets.imap_host, secrets.imap_port, ssl_context=_build_ssl_context(secrets), timeout=30)
         imap.login(secrets.email_address, secrets.email_password)
 
@@ -509,7 +536,11 @@ def poll_mailbox_impl(
 
         uidvalidity_raw = imap.response("UIDVALIDITY")[1]
         uidvalidity = (uidvalidity_raw[0] if uidvalidity_raw and uidvalidity_raw[0] else b"0").decode()
-        since_str = _format_imap_date(datetime.date.today() - datetime.timedelta(days=lookback_days))
+        if collect_since_dt is not None:
+            since_date = collect_since_dt.date() - datetime.timedelta(days=1)
+        else:
+            since_date = datetime.date.today() - datetime.timedelta(days=lookback_days)
+        since_str = _format_imap_date(since_date)
         status, data = imap.uid("SEARCH", None, "SINCE", since_str)
         if status != "OK":
             log_event("IMAP_SEARCH_ERR", f"IMAP SEARCH SINCE {since_str} failed ({status!r})", also_print=True)
@@ -517,7 +548,11 @@ def poll_mailbox_impl(
 
         uids = data[0].split() if (data and data[0]) else []
         key_prefix = f"{folder}:{uidvalidity}:"
-        seen_keys = store.get_known_imap_keys(key_prefix, allowed_senders=allowed_senders)
+        seen_keys = store.get_known_imap_keys(
+            key_prefix,
+            allowed_senders=allowed_senders,
+            collect_since=collect_since_iso,
+        )
         unseen_uids = [
             u for u in uids if f"{key_prefix}{u.decode('ascii', errors='ignore')}" not in seen_keys
         ]
@@ -543,7 +578,7 @@ def poll_mailbox_impl(
                         imap=imap, uid_bytes=uid_bytes, imap_key=imap_key, hdr_payload=hdr_payload,
                         allowed_senders=allowed_senders, doc_exts=doc_exts, img_exts=img_exts,
                         config=config, store=store, seen_keys=seen_keys, ingest_fn=ingest_fn,
-                        readonly=readonly,
+                        readonly=readonly, collect_since_dt=collect_since_dt,
                     )
                     if disp_code == "ACCEPTED":
                         accepted_count += 1

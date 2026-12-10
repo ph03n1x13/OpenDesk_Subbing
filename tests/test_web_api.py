@@ -94,9 +94,25 @@ class WebApiTests(unittest.TestCase):
             self.assertNotIn("fake-gemini-key-1234", raw_dump)
             self.assertNotIn("fake-openrouter-key-5678", raw_dump)
 
-            # 9. Settings PUT validates config cleanly
+            # 9. Settings PUT validates config cleanly & persists collect_since + lookback_days
             bad_put = client.put("/api/settings", json={"config": {"mailbox": {"typo": 1}}})
             self.assertEqual(bad_put.status_code, 400)
+
+            cur_cfg = settings_resp.json()["config"]
+            self.assertEqual(cur_cfg["mailbox"]["collect_since"], "")
+            self.assertEqual(cur_cfg["mailbox"]["lookback_days"], 5)
+
+            cur_cfg["mailbox"]["collect_since"] = "2026-12-10T11:45"
+            cur_cfg["mailbox"]["lookback_days"] = 14
+            ok_put = client.put("/api/settings", json={"config": cur_cfg})
+            self.assertEqual(ok_put.status_code, 200)
+            saved_mb = ok_put.json()["config"]["mailbox"]
+            self.assertEqual(saved_mb["collect_since"], "2026-12-10T11:45:00")
+            self.assertEqual(saved_mb["lookback_days"], 14)
+
+            cur_cfg["mailbox"]["collect_since"] = "invalid-timestamp"
+            bad_cutoff = client.put("/api/settings", json={"config": cur_cfg})
+            self.assertEqual(bad_cutoff.status_code, 400)
 
     def test_lan_mode_enforces_desk_pin_cookie_auth(self) -> None:
         with DeskHarness(desk_pin="654321") as h:

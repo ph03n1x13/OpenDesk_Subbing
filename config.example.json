@@ -2,6 +2,7 @@
   "mailbox": {
     "poll_interval_seconds": 180,
     "lookback_days": 5,
+    "collect_since": "",
     "imap_folder": "INBOX",
     "leave_untouched_in_inbox": true,
     "optional_move_to_folder": ""

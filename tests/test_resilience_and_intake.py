@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import unittest
 from unittest.mock import patch
@@ -356,6 +357,166 @@ class ResilienceAndIntakeTests(unittest.TestCase):
             self.assertFalse(res["triggered"])
             self.assertIn("neither GEMINI_API_KEY", res["reason"])
             self.assertIsNone(h.store.kv_get("daily_flush_state"))
+
+    def test_collect_since_cutoff_timezones_zero_refetch_hotadd_and_recovery(self) -> None:
+        from pipeline.config import load_secrets
+        from pipeline.intake_imap import _format_imap_date
+
+        pr_texts = {
+            "OldNonWL": (
+                "DHAKA: Surma Agro Fisheries commissioned a cold-storage shrimp processing terminal in Sylhet "
+                "worth Tk140 crore to boost frozen seafood exports to European buyers."
+            ),
+            "BeforeAlpha": (
+                "CHATTOGRAM: Karnaphuli Shipbuilders delivered two tugboats to port authorities under a "
+                "Tk310 crore harbour modernisation contract signed in July."
+            ),
+            "StrangerBeta": (
+                "KHULNA: Sundarbans Honey Cooperative opened a laboratory testing centre in Satkhira "
+                "with grant support of Tk45 crore for organic beekeepers."
+            ),
+            "ExactGamma": (
+                "RAJSHAHI: Barind Solar Irrigation installed 320 photovoltaic water pumps for mango orchards "
+                "across Chapainawabganj at a total cost of Tk275 crore."
+            ),
+            "AfterDelta": (
+                "BARISHAL: Payra Coastal Ferry Lines launched night catamaran passenger services connecting "
+                "Bhola and Patuakhali islands following a Tk190 crore fleet investment."
+            ),
+            "PostEpsilon": (
+                "RANGPUR: Teesta Ceramic Industries began commercial tile manufacturing at its Saidpur "
+                "kiln complex employing 1,400 technicians after investing Tk520 crore."
+            ),
+        }
+
+        def _make_pr_doc(tag: str) -> bytes:
+            return make_docx_bytes([pr_texts[tag]])
+
+        docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        t03_utc = datetime.datetime(2026, 12, 10, 3, 0, 0, tzinfo=datetime.timezone.utc)
+        t04_utc = datetime.datetime(2026, 12, 10, 4, 0, 0, tzinfo=datetime.timezone.utc)
+        t05_utc = datetime.datetime(2026, 12, 10, 5, 0, 0, tzinfo=datetime.timezone.utc)
+
+        cutoff_04 = t04_utc.astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+        cutoff_05 = t05_utc.astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+
+        with DeskHarness() as h:
+            h.config["mailbox"]["leave_untouched_in_inbox"] = False
+            h.config["mailbox"]["optional_move_to_folder"] = "Processed_PRs"
+
+            # 1. Pre-existing NON_WHITELIST row recorded before collect_since was enabled (03:00 UTC)
+            uid_old_nonwl = h.mailbox.add_message(
+                make_email_bytes(
+                    sender="new.reporter@newsroom.org",
+                    subject="Old pre-cutoff non-whitelist PR",
+                    message_id="<old-nonwl@newsroom.org>",
+                    date="Thu, 10 Dec 2026 03:00:00 +0000",
+                    attachments=[("old_nonwl.docx", _make_pr_doc("OldNonWL"), docx_mime)],
+                )
+            )
+            self.assertEqual(poll_mailbox(config=h.config, secrets=load_secrets(), store=h.store), 0)
+
+            # 2. Enable collect_since at 05:00 UTC; add pre-cutoff (-0000 & +0000), exact (+0000), and post-cutoff (+0600)
+            h.config["mailbox"]["collect_since"] = cutoff_05
+            uid_before_wl = h.mailbox.add_message(
+                make_email_bytes(
+                    sender="editor@newsroom.org",
+                    subject="Before cutoff RFC5322 -0000",
+                    message_id="<before-wl@newsroom.org>",
+                    date="Thu, 10 Dec 2026 04:30:00 -0000",
+                    attachments=[("before_wl.docx", _make_pr_doc("BeforeAlpha"), docx_mime)],
+                )
+            )
+            uid_before_stranger = h.mailbox.add_message(
+                make_email_bytes(
+                    sender="stranger@external.org",
+                    subject="Stranger before cutoff",
+                    message_id="<before-stranger@external.org>",
+                    date="Thu, 10 Dec 2026 04:40:00 +0000",
+                    attachments=[("stranger.docx", _make_pr_doc("StrangerBeta"), docx_mime)],
+                )
+            )
+            uid_exact_wl = h.mailbox.add_message(
+                make_email_bytes(
+                    sender="editor@newsroom.org",
+                    subject="Exact cutoff +0000",
+                    message_id="<exact-wl@newsroom.org>",
+                    date="Thu, 10 Dec 2026 05:00:00 +0000",
+                    attachments=[("exact_wl.docx", _make_pr_doc("ExactGamma"), docx_mime)],
+                )
+            )
+            uid_after_tz = h.mailbox.add_message(
+                make_email_bytes(
+                    sender="desk@newsroom.org",
+                    subject="After cutoff +0600",
+                    message_id="<after-tz@newsroom.org>",
+                    date="Thu, 10 Dec 2026 11:30:00 +0600",  # 05:30:00 UTC
+                    attachments=[("after_tz.docx", _make_pr_doc("AfterDelta"), docx_mime)],
+                )
+            )
+            uid_post_nonwl = h.mailbox.add_message(
+                make_email_bytes(
+                    sender="new.reporter@newsroom.org",
+                    subject="Post-cutoff non-whitelist PR",
+                    message_id="<post-nonwl@newsroom.org>",
+                    date="Thu, 10 Dec 2026 05:15:00 +0000",
+                    attachments=[("post_nonwl.docx", _make_pr_doc("PostEpsilon"), docx_mime)],
+                )
+            )
+
+            h.mailbox.search_calls.clear()
+            h.mailbox.header_fetch_uids.clear()
+            h.mailbox.body_fetch_uids.clear()
+            h.mailbox.copied_uids.clear()
+
+            res_cycle = h.run_cycle(force_flush=True)
+            self.assertEqual(res_cycle["fetched"], 2)
+            self.assertEqual(res_cycle["edited"], 2)
+            self.assertEqual(len(h.llm.calls), 1)
+            self.assertEqual(len(h.llm.calls[0]["ticket_ids"]), 2)
+
+            # IMAP SEARCH SINCE uses 1-day UTC boundary buffer (collect_since_dt.date() - 1 day)
+            expected_since = _format_imap_date(
+                t05_utc.astimezone().date() - datetime.timedelta(days=1)
+            )
+            self.assertEqual(h.mailbox.search_calls[-1], (None, "SINCE", expected_since))
+
+            # Pre-cutoff UIDs spent zero body fetch and were NOT moved to Processed_PRs
+            self.assertCountEqual(h.mailbox.body_fetch_uids, [uid_exact_wl, uid_after_tz])
+            self.assertCountEqual(h.mailbox.copied_uids, [uid_exact_wl, uid_after_tz])
+
+            # 3. Next poll performs ZERO header or body re-fetches for any seen/pre-cutoff UIDs
+            h.mailbox.header_fetch_uids.clear()
+            h.mailbox.body_fetch_uids.clear()
+            self.assertEqual(poll_mailbox(config=h.config, secrets=load_secrets(), store=h.store), 0)
+            self.assertEqual(h.mailbox.header_fetch_uids, [])
+            self.assertEqual(h.mailbox.body_fetch_uids, [])
+
+            # 4. Hot-add new.reporter -> ingests post-cutoff NON_WHITELIST, refuses pre-cutoff backfill
+            h.config["filtering"]["allowed_senders"].append("new.reporter@newsroom.org")
+            h.mailbox.header_fetch_uids.clear()
+            h.mailbox.body_fetch_uids.clear()
+            self.assertEqual(poll_mailbox(config=h.config, secrets=load_secrets(), store=h.store), 1)
+            self.assertEqual(h.mailbox.header_fetch_uids, [uid_post_nonwl])
+            self.assertEqual(h.mailbox.body_fetch_uids, [uid_post_nonwl])
+
+            # 5. Lower collect_since to 04:00 UTC -> recovers BEFORE_CUTOFF whitelisted email (04:30 -0000),
+            #    keeps non-whitelisted stranger cached without header re-fetch, and keeps 03:00 blocked
+            h.config["mailbox"]["collect_since"] = cutoff_04
+            h.mailbox.header_fetch_uids.clear()
+            h.mailbox.body_fetch_uids.clear()
+            self.assertEqual(poll_mailbox(config=h.config, secrets=load_secrets(), store=h.store), 1)
+            self.assertEqual(h.mailbox.header_fetch_uids, [uid_before_wl])
+            self.assertEqual(h.mailbox.body_fetch_uids, [uid_before_wl])
+
+            # 6. Clear collect_since -> recovers 03:00 hot-added sender while stranger stays cached
+            h.config["mailbox"]["collect_since"] = ""
+            self.assertGreater(t04_utc, t03_utc)
+            h.mailbox.header_fetch_uids.clear()
+            h.mailbox.body_fetch_uids.clear()
+            self.assertEqual(poll_mailbox(config=h.config, secrets=load_secrets(), store=h.store), 1)
+            self.assertEqual(h.mailbox.header_fetch_uids, [uid_old_nonwl])
+            self.assertEqual(h.mailbox.body_fetch_uids, [uid_old_nonwl])
 
 
 if __name__ == "__main__":

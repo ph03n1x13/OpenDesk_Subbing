@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import json
 from pathlib import Path
 import tempfile
@@ -14,6 +15,7 @@ from pipeline.config import (
     DEFAULT_CONFIG,
     load_secrets,
     mask_secrets_summary,
+    parse_collect_since,
     save_config,
     update_env_secrets,
     validate_and_normalize_config,
@@ -127,6 +129,48 @@ class ConfigTests(unittest.TestCase):
                 self.assertTrue(masked["gemini_key_set"])
                 self.assertEqual(masked["gemini_key_hint"], "...9876")
                 self.assertTrue(masked["desk_pin_set"])
+
+    def test_collect_since_normalization_and_validation(self) -> None:
+        self.assertIsNone(parse_collect_since(""))
+        self.assertIsNone(parse_collect_since("   "))
+
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["mailbox"]["collect_since"] = "  2026-12-10  "
+        self.assertEqual(
+            validate_and_normalize_config(cfg)["mailbox"]["collect_since"],
+            "2026-12-10T00:00:00",
+        )
+
+        cfg["mailbox"]["collect_since"] = "2026-12-10T11:45"
+        self.assertEqual(
+            validate_and_normalize_config(cfg)["mailbox"]["collect_since"],
+            "2026-12-10T11:45:00",
+        )
+
+        cfg["mailbox"]["collect_since"] = "2026-12-10 11:45:32"
+        self.assertEqual(
+            validate_and_normalize_config(cfg)["mailbox"]["collect_since"],
+            "2026-12-10T11:45:32",
+        )
+
+        expected_utc_local = (
+            datetime.datetime(2026, 12, 10, 5, 30, 0, tzinfo=datetime.timezone.utc)
+            .astimezone()
+            .replace(tzinfo=None)
+            .isoformat(timespec="seconds")
+        )
+        for aware_raw in ("2026-12-10T05:30:00Z", "2026-12-10T11:30:00+06:00"):
+            cfg["mailbox"]["collect_since"] = aware_raw
+            self.assertEqual(
+                validate_and_normalize_config(cfg)["mailbox"]["collect_since"],
+                expected_utc_local,
+            )
+
+        for bad_val in (None, True, False, 12345, 12.5, "not-a-date", "2026-02-30", "2026/12/10"):
+            bad_cfg = copy.deepcopy(DEFAULT_CONFIG)
+            bad_cfg["mailbox"]["collect_since"] = bad_val
+            with self.assertRaises(ConfigError):
+                validate_and_normalize_config(bad_cfg)
 
 
 if __name__ == "__main__":

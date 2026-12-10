@@ -38,6 +38,10 @@ from .utils import (
 
 EMAIL_BASIC_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 HHMM_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+COLLECT_SINCE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})"
+    r"(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)([Zz]|[+-]\d{2}:?\d{2})?)?$"
+)
 
 ALLOWED_ENV_KEYS = (
     "IMAP_HOST",
@@ -62,9 +66,41 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
 
+def parse_collect_since(raw: str) -> datetime.datetime | None:
+    """Parse an optional `collect_since` string into a local naive seconds-precision `datetime`."""
+    if not isinstance(raw, str):
+        raise ValueError(f"Expected ISO-8601 datetime string, got {type(raw).__name__}")
+    s = raw.strip()
+    if not s:
+        return None
+    m = COLLECT_SINCE_RE.match(s)
+    if not m:
+        raise ValueError(
+            f"Invalid collect_since timestamp {raw!r}; expected YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS]"
+        )
+    date_part, time_part, tz_part = m.group(1), m.group(2), m.group(3)
+    if time_part is None:
+        d = datetime.date.fromisoformat(date_part)
+        return datetime.datetime(d.year, d.month, d.day, 0, 0, 0)
+
+    iso_str = f"{date_part}T{time_part}"
+    if tz_part:
+        if tz_part in ("Z", "z"):
+            iso_str += "+00:00"
+        elif len(tz_part) == 5:  # ±HHMM -> ±HH:MM
+            iso_str += f"{tz_part[:3]}:{tz_part[3:]}"
+        else:
+            iso_str += tz_part
+    dt = datetime.datetime.fromisoformat(iso_str)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt.replace(microsecond=0)
+
+
 class MailboxConfig(_StrictModel):
     poll_interval_seconds: StrictInt = Field(default=180, ge=15, le=86400)
     lookback_days: StrictInt = Field(default=5, ge=1, le=90)
+    collect_since: str = ""
     imap_folder: str = Field(default="INBOX", min_length=1)
     leave_untouched_in_inbox: StrictBool = True
     optional_move_to_folder: str = ""
@@ -73,6 +109,12 @@ class MailboxConfig(_StrictModel):
     @classmethod
     def _strip_str(cls, v: str) -> str:
         return v.strip()
+
+    @field_validator("collect_since", mode="before")
+    @classmethod
+    def _validate_collect_since(cls, v: Any) -> str:
+        dt = parse_collect_since(v)
+        return "" if dt is None else dt.isoformat(timespec="seconds")
 
 
 class FilteringConfig(_StrictModel):

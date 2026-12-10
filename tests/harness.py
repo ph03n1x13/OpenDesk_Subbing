@@ -95,13 +95,15 @@ def make_email_bytes(
     body_text: str = "",
     body_html: str = "",
     message_id: str | None = None,
+    date: str = "Wed, 09 Dec 2026 09:00:00 +0600",
     attachments: list[tuple[str, bytes, str]] | None = None,
 ) -> bytes:
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = "desk@newsroom.org"
     msg["Subject"] = subject
-    msg["Date"] = "Wed, 09 Dec 2026 09:00:00 +0600"
+    if date:
+        msg["Date"] = date
     if message_id:
         msg["Message-ID"] = message_id
 
@@ -135,6 +137,10 @@ class FakeIMAPMailbox:
         self.logged_in = False
         self.selected_readonly: bool | None = None
         self.last_body_fetch_spec: str = ""
+        self.search_calls: list[tuple[Any, ...]] = []
+        self.header_fetch_uids: list[str] = []
+        self.body_fetch_uids: list[str] = []
+        self.copied_uids: list[str] = []
         self.capabilities = (b"IMAP4REV1", b"UIDPLUS")
 
     def add_message(self, raw_bytes: bytes) -> str:
@@ -159,10 +165,22 @@ class FakeIMAPMailbox:
             return "UIDVALIDITY", [self.uidvalidity.encode()]
         return code, [b""]
 
+    def create(self, _folder: str) -> tuple[str, list[bytes]]:
+        return "OK", [b"Created"]
+
+    def subscribe(self, _folder: str) -> tuple[str, list[bytes]]:
+        return "OK", [b"Subscribed"]
+
     def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
         cmd = command.upper()
         if cmd == "SEARCH":
+            self.search_calls.append(args)
             return "OK", [" ".join(self.messages.keys()).encode()]
+        if cmd == "COPY":
+            uid_arg = args[0]
+            uid_str = uid_arg.decode() if isinstance(uid_arg, (bytes, bytearray)) else str(uid_arg)
+            self.copied_uids.append(uid_str)
+            return "OK", [b"Copied"]
         if cmd == "FETCH":
             uid_arg = args[0]
             spec = str(args[1]).upper()
@@ -174,9 +192,11 @@ class FakeIMAPMailbox:
                 if raw is None:
                     continue
                 if "HEADER.FIELDS" in spec:
+                    self.header_fetch_uids.append(u)
                     hdr_only = raw.split(b"\r\n\r\n", 1)[0].split(b"\n\n", 1)[0] + b"\r\n\r\n"
                     out.append((f"1 (UID {u} BODY[HEADER.FIELDS] {{{len(hdr_only)}}}".encode(), hdr_only))
                 else:
+                    self.body_fetch_uids.append(u)
                     self.last_body_fetch_spec = spec
                     out.append((f"1 (UID {u} BODY[] {{{len(raw)}}}".encode(), raw))
             return "OK", out

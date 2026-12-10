@@ -4,6 +4,14 @@ import { api } from "./api.js";
 import { el, linesToList } from "./dom.js";
 import { buildAppearanceSettingsTab } from "./settings_appearance.js";
 
+function formatLocalDateTimeSeconds(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+    `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  );
+}
+
 export async function renderSettingsView(
   container,
   { onClose, onSaved, onToast, initialTab = "appearance", onTabChange = null }
@@ -37,6 +45,8 @@ export async function renderSettingsView(
       folder: cfg.mailbox.imap_folder || "INBOX",
       moveFolder: cfg.mailbox.optional_move_to_folder || "",
       pollInterval: String(cfg.mailbox.poll_interval_seconds),
+      collectSince: cfg.mailbox.collect_since || "",
+      lookbackDays: String(cfg.mailbox.lookback_days || 5),
       allowedSenders: (cfg.filtering.allowed_senders || []).join("\n"),
       blockedKw: (cfg.filtering.blocked_subject_keywords || []).join(", "),
       leaveUntouched: Boolean(cfg.mailbox.leave_untouched_in_inbox),
@@ -213,6 +223,52 @@ export async function renderSettingsView(
     });
     pollInput.addEventListener("input", () => { mailDraft.pollInterval = pollInput.value; });
 
+    const collectSinceInput = el("input", {
+      id: "set-collect-since",
+      className: "input",
+      type: "datetime-local",
+      step: "1",
+      value: mailDraft.collectSince,
+    });
+    collectSinceInput.addEventListener("input", () => {
+      mailDraft.collectSince = collectSinceInput.value;
+    });
+
+    const fromNowBtn = el("button", {
+      id: "btn-collect-since-now",
+      className: "btn btn-secondary",
+      type: "button",
+      textContent: "From Now",
+      onClick: () => {
+        const nowStr = formatLocalDateTimeSeconds();
+        collectSinceInput.value = nowStr;
+        mailDraft.collectSince = nowStr;
+      },
+    });
+
+    const clearCutoffBtn = el("button", {
+      id: "btn-collect-since-clear",
+      className: "btn btn-secondary",
+      type: "button",
+      textContent: "Clear",
+      onClick: () => {
+        collectSinceInput.value = "";
+        mailDraft.collectSince = "";
+      },
+    });
+
+    const lookbackInput = el("input", {
+      id: "set-lookback-days",
+      className: "input",
+      type: "number",
+      min: "1",
+      max: "90",
+      value: mailDraft.lookbackDays,
+    });
+    lookbackInput.addEventListener("input", () => {
+      mailDraft.lookbackDays = lookbackInput.value;
+    });
+
     const allowedArea = el("textarea", {
       id: "set-allowed-senders",
       className: "textarea",
@@ -289,6 +345,12 @@ export async function renderSettingsView(
         const nextCfg = structuredClone(data.config);
         nextCfg.mailbox.imap_folder = folderInput.value.trim() || "INBOX";
         nextCfg.mailbox.poll_interval_seconds = Math.max(15, Number(pollInput.value || 180));
+        nextCfg.mailbox.collect_since = collectSinceInput.value.trim();
+        const rawLookback = Number(lookbackInput.value);
+        nextCfg.mailbox.lookback_days = Math.min(
+          90,
+          Math.max(1, Math.trunc(Number.isFinite(rawLookback) && lookbackInput.value.trim() !== "" ? rawLookback : 5))
+        );
         nextCfg.mailbox.leave_untouched_in_inbox = untouchedCb.checked;
         nextCfg.mailbox.optional_move_to_folder = moveFolderInput.value.trim();
         nextCfg.filtering.allowed_senders = linesToList(allowedArea.value);
@@ -337,6 +399,18 @@ export async function renderSettingsView(
       el("div", { className: "field-row" },
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "set-imap-folder", textContent: "IMAP Folder" }), folderInput),
         el("div", { className: "field-group" }, el("label", { className: "field-label", for: "set-poll-interval", textContent: "Poll Interval (seconds)" }), pollInput)
+      ),
+      el("div", { className: "field-row" },
+        el("div", { className: "field-group" },
+          el("label", { className: "field-label", for: "set-collect-since", textContent: "Collect PRs From (Start Date & Time)" }),
+          el("div", { className: "range-row", style: "gap: 8px;" }, collectSinceInput, fromNowBtn, clearCutoffBtn),
+          el("span", { className: "field-hint", textContent: "Only emails received at or after this local timestamp are collected." })
+        ),
+        el("div", { className: "field-group" },
+          el("label", { className: "field-label", for: "set-lookback-days", textContent: "Rolling Lookback Window (days)" }),
+          lookbackInput,
+          el("span", { className: "field-hint", textContent: "Used when Start Date & Time is empty (1-90 days)." })
+        )
       ),
       el("div", { className: "field-group" },
         el("label", { className: "field-label", for: "set-allowed-senders", textContent: "Allowed Senders (one email per line)" }),
